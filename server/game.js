@@ -30,6 +30,8 @@ class Game {
     this.deadline = null;
     this.turns = [];
     this.order = []; // ลำดับผู้ยิงของรอบที่กำลังเปิดคำสั่ง
+    this.starterId = null; // คนเริ่มของรอบนี้ (ใช้กับการหมุนเวียน)
+    this.submitCount = 0; // จำนวนคนที่กดส่งแล้วในรอบนี้
     this.current = null;
     this.idleRounds = 0;
     this.winnerIds = [];
@@ -103,6 +105,11 @@ class Game {
   botAct(id) {
     const bot = this.player(id);
     if (!bot.isBot) fail('ผู้เล่นนี้ไม่ใช่บอท');
+    const refuge = Bot.decideEscape(this.view(id), bot.level, this.random);
+    if (refuge !== null) {
+      this.escape(id, refuge);
+      if (bot.submitted) return; // กระสุนหมดจากการสละยาน ระบบส่งคำสั่งว่างให้แล้ว
+    }
     this.submit(id, Bot.decideShots(this.view(id), bot.level, this.random));
   }
 
@@ -110,8 +117,14 @@ class Game {
     return this.players.some((p) => !p.isBot && !p.left);
   }
 
+  /** คนจริงที่ยังไม่ได้ส่งคำสั่งในรอบนี้ */
+  pendingHumans() {
+    if (this.phase !== 'command') return [];
+    return this.players.filter((p) => !p.isBot && p.alive && !p.submitted);
+  }
+
   freshState() {
-    return { ships: [], ready: false, bullets: 0, shots: {}, alive: true, draft: [], command: [], submitted: false };
+    return { ships: [], ready: false, bullets: 0, shots: {}, alive: true, draft: [], command: [], submitted: false, submitRank: null, escapedRound: null };
   }
 
   setConnected(id, connected) {
@@ -170,7 +183,7 @@ class Game {
   updateSettings(id, settings = {}) {
     this.requireHost(id);
     if (this.phase !== 'lobby') fail('เปลี่ยนการตั้งค่าได้เฉพาะในห้องรอ');
-    const { startBullets, commandSeconds, autoBullet } = settings || {};
+    const { startBullets, commandSeconds, autoBullet, turnOrder, shipEscape } = settings || {};
     if (startBullets !== undefined) {
       if (!Number.isInteger(startBullets) || startBullets < CONFIG.minStartBullets || startBullets > CONFIG.maxStartBullets) {
         fail('จำนวนกระสุนไม่ถูกต้อง');
@@ -184,6 +197,14 @@ class Game {
     if (autoBullet !== undefined) {
       if (typeof autoBullet !== 'boolean') fail('การตั้งค่าเพิ่มกระสุนไม่ถูกต้อง');
       this.settings.autoBullet = autoBullet;
+    }
+    if (turnOrder !== undefined) {
+      if (!CONFIG.turnOrders.includes(turnOrder)) fail('ลำดับการยิงไม่ถูกต้อง');
+      this.settings.turnOrder = turnOrder;
+    }
+    if (shipEscape !== undefined) {
+      if (typeof shipEscape !== 'boolean') fail('การตั้งค่าสละยานไม่ถูกต้อง');
+      this.settings.shipEscape = shipEscape;
     }
   }
 
@@ -258,12 +279,25 @@ class Game {
     this.turns = [];
     this.current = null;
     this.deadline = this.now() + this.settings.commandSeconds * 1000;
+    this.starterId = this.nextStarter().id;
+    this.submitCount = 0;
     for (const p of this.players) {
       p.draft = [];
       p.command = [];
+      p.submitRank = null;
       p.submitted = !p.alive || p.bullets === 0;
     }
     this.emit({ type: 'round', round: this.round, refill });
+  }
+
+  /** คนเริ่มของรอบใหม่: คนที่ยังรอดคนถัดไปตามที่นั่ง จะได้ไม่มีใครเริ่มก่อนสองรอบติดเพราะมีคนตกรอบ */
+  nextStarter() {
+    const from = this.players.findIndex((p) => p.id === this.starterId); // รอบแรกได้ -1
+    for (let step = 1; step <= this.players.length; step++) {
+      const player = this.players[(from + step) % this.players.length];
+      if (player.alive) return player;
+    }
+    return this.players[0];
   }
 
   checkShots(player, shots) {
@@ -286,6 +320,28 @@ class Game {
     });
   }
 
+  /**
+   * สละยาน: ช่องที่ยังไม่โดนของยานใหญ่แตกตัวเป็นยานเล็กหนีไปช่องใหม่ มีผลทันทีก่อนเปิดคำสั่งรอบนี้
+   * คนอื่นยังไม่รู้จนกว่าจะเริ่มเปิดคำสั่ง คนที่ส่งคำสั่งช้าจะได้ไม่ได้เปรียบ
+   */
+  escape(id, cell) {
+    if (this.phase !== 'command') fail('สละยานได้เฉพาะช่วงวางคำสั่ง');
+    if (!this.settings.shipEscape) fail('ห้องนี้ไม่ได้เปิดลูกเล่นสละยาน');
+    const player = this.player(id);
+    if (!player.alive || player.submitted) fail('ส่งคำสั่งหรือตกรอบแล้ว สละยานไม่ได้');
+    const ship = Rules.escapableShip(player.ships, player.shots);
+    if (!ship) fail('ยานใหญ่ต้องโดน 2 ช่องก่อน');
+    if (player.bullets < CONFIG.escapeCost) fail(`ต้องมีกระสุนอย่างน้อย ${CONFIG.escapeCost} นัด`);
+    if (!Rules.escapeTargets(player.ships, player.shots).includes(cell)) fail('หนีไปช่องนี้ไม่ได้');
+
+    ship.gone = Rules.cellsOf(ship).find((c) => player.shots[c] !== 'hit');
+    player.ships.push({ size: 1, r: Math.floor(cell / Rules.SIZE), c: cell % Rules.SIZE, dir: 'h' });
+    player.bullets -= CONFIG.escapeCost; // กระสุนที่จ่ายหายไปจากเกม
+    player.draft = player.draft.slice(0, player.bullets);
+    player.escapedRound = this.round;
+    if (player.bullets === 0) this.submit(id, []);
+  }
+
   /** เก็บช่องที่เลือกค้างไว้ ถ้าหมดเวลาจะใช้ชุดนี้ */
   setDraft(id, shots) {
     const player = this.player(id);
@@ -297,6 +353,7 @@ class Game {
     player.command = this.checkShots(player, shots);
     player.draft = [];
     player.submitted = true;
+    player.submitRank = ++this.submitCount;
     this.maybeReveal();
   }
 
@@ -324,23 +381,33 @@ class Game {
     this.phase = 'reveal';
     this.deadline = null;
     this.current = null;
-    // คนที่ได้เปิดก่อนหมุนเวียนไปทุกรอบ
-    const offset = (this.round - 1) % this.players.length;
-    const order = [...this.players.slice(offset), ...this.players.slice(0, offset)];
+    const first = Math.max(0, this.players.findIndex((p) => p.id === this.starterId));
+    const order = [...this.players.slice(first), ...this.players.slice(0, first)];
+    if (this.settings.turnOrder === 'fastest') {
+      // คนที่หมดเวลา (ระบบส่งให้) ต่อท้าย โดยเรียงกันเองแบบหมุนเวียน
+      const rank = (p) => p.submitRank ?? Number.MAX_SAFE_INTEGER;
+      order.sort((a, b) => rank(a) - rank(b));
+    }
     this.turns = order
       .filter((p) => p.alive && p.command.length > 0)
       .map((p) => ({ shooterId: p.id, shots: p.command }));
     this.order = this.turns.map((t) => t.shooterId);
     this.idleRounds = this.turns.length ? 0 : this.idleRounds + 1;
+    for (const p of this.players) {
+      if (p.escapedRound === this.round && !p.left) this.emit({ type: 'escape', playerId: p.id });
+    }
     this.emit(this.turns.length ? { type: 'reveal' } : { type: 'idle', count: this.idleRounds });
   }
 
-  /** เดินการเปิดคำสั่งหนึ่งจังหวะ: เปิดคำสั่งของคนถัดไป, ยิงหนึ่งนัด หรือจบรอบ */
+  /** เดินการเปิดคำสั่งหนึ่งจังหวะ: เปิดคำสั่งของคนถัดไป, ยิงหนึ่งนัด, ระเบิดกระดาน หรือจบรอบ */
   step() {
     if (this.phase !== 'reveal') return;
+    if (this.checkLastStanding()) return; // กระดานที่เพิ่งระเบิดทำให้เหลือคนเดียว
 
     if (this.current && this.current.pending.length) {
-      this.fire(this.current.shooterId, this.current.pending.shift());
+      const covered = this.findCoveredBoard();
+      if (covered) this.wipe(covered);
+      else this.fire(this.current.shooterId, this.current.pending.shift());
       return;
     }
 
@@ -358,13 +425,75 @@ class Game {
     else this.startCommand();
   }
 
-  fire(shooterId, { target, cell }) {
+  /**
+   * กระดานที่ทุกช่องถูกยิงแล้วหรือกำลังจะถูกยิงในคำสั่งที่เปิดอยู่ แพ้แน่นอน จึงระเบิดได้เลย
+   * ยกเว้นยังมีกระดานอื่นในคำสั่งนี้ที่ต้องตกรอบก่อน (ห้ามสลับลำดับการตกรอบ เพราะมีผลต่อผู้ชนะ)
+   */
+  findCoveredBoard() {
+    const { pending } = this.current;
+    const aim = (p, cell) => pending.findIndex((s) => s.target === p.id && s.cell === cell);
+    // ลำดับของนัดใน pending ที่ทำให้กระดานนั้นจมครบ ถ้าชุดนี้ยังจมไม่ครบคืน Infinity
+    const sinksAt = (p) => Math.max(...p.ships
+      .flatMap(Rules.liveCells)
+      .filter((cell) => p.shots[cell] !== 'hit')
+      .map((cell) => (aim(p, cell) < 0 ? Infinity : aim(p, cell))));
+    const targets = [...new Set(pending.map((s) => s.target))].map((id) => this.player(id)).filter((p) => p.alive);
+    const cells = Array.from({ length: Rules.SIZE * Rules.SIZE }, (_, cell) => cell);
+
+    return targets.find((victim) => cells.every((cell) => victim.shots[cell] || aim(victim, cell) >= 0)
+      && targets.every((other) => other === victim || sinksAt(other) > sinksAt(victim))) || null;
+  }
+
+  /**
+   * ระเบิดกระดาน: ยิงทุกนัดที่เล็งกระดานนี้พร้อมกัน รวมนัดของคนที่ยังไม่ถึงคิว (ซึ่งเป็นช่องซ้ำทั้งหมด)
+   * ผลเรื่องกระสุนและการตกรอบเท่ากับยิงทีละนัด
+   */
+  wipe(victim) {
+    const { shooterId, pending } = this.current;
+    const resolve = (id, shots) => shots.filter((shot) => {
+      if (shot.target !== victim.id) return true;
+      this.resolveShot(id, shot);
+      return false;
+    });
+    this.current.pending = resolve(shooterId, pending);
+    for (const turn of this.turns) turn.shots = resolve(turn.shooterId, turn.shots);
+    this.emit({ type: 'wipe', shooterId, target: victim.id, count: pending.length - this.current.pending.length });
+    // ยังไม่จบเกมทันที ให้ผู้เล่นได้เห็นระเบิดก่อน แล้ว step ถัดไปค่อยตัดสิน
+  }
+
+  fire(shooterId, shot) {
+    const event = this.resolveShot(shooterId, shot);
+    if (event.eliminated) event.skipped = this.skipShotsAt(shot.target);
+    this.emit(event);
+    if (event.eliminated) this.checkLastStanding();
+  }
+
+  /**
+   * กระดานตกรอบแล้ว ข้ามนัดที่ยังรอยิงใส่กระดานนั้นทั้งหมด คืนจำนวนที่ข้าม
+   * กระสุนถือว่าใช้ไปแล้ว ผลเท่ากับยิงทีละนัด (ยิงกระดานที่ตกรอบไม่โดน และกระสุนหายไป)
+   */
+  skipShotsAt(target) {
+    let skipped = 0;
+    const skip = (shooterId, shots) => {
+      const kept = shots.filter((s) => s.target !== target);
+      const shooter = this.player(shooterId);
+      shooter.bullets = Math.max(0, shooter.bullets - (shots.length - kept.length));
+      skipped += shots.length - kept.length;
+      return kept;
+    };
+    if (this.current) this.current.pending = skip(this.current.shooterId, this.current.pending);
+    for (const turn of this.turns) turn.shots = skip(turn.shooterId, turn.shots);
+    return skipped;
+  }
+
+  /** คิดผลของกระสุนหนึ่งนัด แล้วคืนข้อมูลเหตุการณ์ (ยังไม่ประกาศ) */
+  resolveShot(shooterId, { target, cell }) {
     const shooter = this.player(shooterId);
     const victim = this.player(target);
     shooter.bullets = Math.max(0, shooter.bullets - 1);
 
     const repeat = Boolean(victim.shots[cell]);
-    const ship = victim.ships.find((s) => Rules.cellsOf(s).includes(cell));
+    const ship = victim.ships.find((s) => Rules.liveCells(s).includes(cell));
     const hit = !repeat && Boolean(ship);
     if (!repeat) victim.shots[cell] = hit ? 'hit' : 'miss';
 
@@ -383,17 +512,15 @@ class Game {
       victim.bullets += 1;
       event.transferred = true;
     }
-
-    this.emit(event);
-    if (event.eliminated) this.checkLastStanding();
+    return event;
   }
 
   isSunk(player, ship) {
-    return Rules.cellsOf(ship).every((cell) => player.shots[cell] === 'hit');
+    return Rules.liveCells(ship).every((cell) => player.shots[cell] === 'hit');
   }
 
   shipCellsLeft(player) {
-    return player.ships.flatMap((s) => Rules.cellsOf(s)).filter((cell) => player.shots[cell] !== 'hit').length;
+    return player.ships.flatMap(Rules.liveCells).filter((cell) => player.shots[cell] !== 'hit').length;
   }
 
   // ---------- จบเกม ----------
@@ -445,6 +572,8 @@ class Game {
       timeLeftMs: this.deadline ? Math.max(0, this.deadline - this.now()) : null,
       players: this.players.map((p) => {
         const showAll = p.id === viewerId || this.phase === 'over';
+        // การสละยานของคนอื่นในรอบนี้ยังเป็นความลับจนกว่าจะเปิดคำสั่ง
+        const secret = this.phase === 'command' && p.id !== viewerId && p.escapedRound === this.round;
         return {
           id: p.id,
           name: p.name,
@@ -453,11 +582,13 @@ class Game {
           connected: p.connected,
           left: p.left,
           alive: p.alive,
-          bullets: p.bullets,
+          bullets: p.bullets + (secret ? CONFIG.escapeCost : 0),
+          escaped: p.escapedRound !== null && !secret,
           ready: p.ready,
           submitted: p.submitted,
           shots: { ...p.shots },
-          ships: showAll ? p.ships : p.ships.filter((s) => this.isSunk(p, s)),
+          // ซากยานใหญ่ที่สละแล้วไม่เปิดให้คนอื่น เพราะจะบอกใบ้ว่าช่องไหนว่างลง
+          ships: showAll ? p.ships : p.ships.filter((s) => s.gone === undefined && this.isSunk(p, s)),
           cellsLeft: p.ships.length ? this.shipCellsLeft(p) : null,
         };
       }),

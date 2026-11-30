@@ -143,6 +143,39 @@ test('เล่นกับบอทผ่านเซิร์ฟเวอร�
   assert.equal(app.rooms.size, 0);
 });
 
+test('ส่งก่อนยิงก่อน: บอทรอจังหวะของตัวเอง พอคนส่งครบจึงส่งต่อทันที', async (t) => {
+  const { app, client } = await start(t, { botDelayMs: [2, 5], botRaceMs: [60_000, 60_000], delays: { start: 60_000 } });
+  const a = await client();
+  const room = await a.send('create', { name: 'A' });
+  await a.send('addBot', { level: 'hard' });
+  await a.send('addBot', { level: 'easy' });
+  assert.ok((await a.send('settings', { turnOrder: 'fastest' })).ok);
+  await a.send('start');
+  await a.send('place', { ships: Rules.randomFleet() });
+  await a.until((s) => s.phase === 'command');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const { game } = app.rooms.get(room.code);
+  assert.equal(game.pendingBots().length, 2, 'บอทยังไม่ถึงเวลาส่ง');
+
+  const target = a.state.players[1].id;
+  await a.send('submit', { shots: [{ target, cell: 0 }] });
+  const shown = await a.until((s) => s.phase === 'reveal');
+  assert.equal(shown.reveal.order[0], room.playerId, 'คนส่งก่อนได้ยิงก่อน');
+});
+
+test('ส่งก่อนยิงก่อน: บอทส่งเองได้แม้คนจริงยังไม่ส่ง', async (t) => {
+  const { app, client } = await start(t, { botRaceMs: [20, 60] });
+  const a = await client();
+  const room = await a.send('create', { name: 'A' });
+  await a.send('addBot', { level: 'hard' });
+  await a.send('addBot', { level: 'easy' });
+  await a.send('settings', { turnOrder: 'fastest' });
+  await a.send('start');
+  await a.send('place', { ships: Rules.randomFleet() });
+  await a.until((s) => s.phase === 'command' && s.players.filter((p) => p.isBot).every((p) => p.submitted));
+  assert.equal(app.rooms.get(room.code).game.pendingHumans().length, 1);
+});
+
 test('หมดเวลาแล้วเกมเดินต่อเอง และห้องร้างถูกลบ', async (t) => {
   const { app, client } = await start(t, { emptyRoomMs: 50 });
   const a = await client();

@@ -10,6 +10,8 @@
   let selected = []; // ช่องที่เลือกจะยิง [{target, cell}]
   let selectedRound = null;
   let targetView = null; // ผู้เล่นที่กำลังเปิดกระดานดูตอนสั่งยิง
+  let escapeMode = false; // กำลังเลือกช่องให้ยานเล็กหนี
+  let escapeCell = null;
   const folds = { own: false, all: false, over: true, log: false }; // ส่วนที่หุบ/กางได้: กางอยู่หรือไม่
   let scrollAfterRender = null; // selector ที่ต้องเลื่อนจอไปหาหลังวาดหน้าใหม่
   let fleet = []; // เรือที่กำลังจัดวาง
@@ -41,6 +43,9 @@
     const seconds = Number(read('localStorage', 'commandSeconds'));
     if (commandSeconds.includes(seconds)) out.commandSeconds = seconds;
     if (read('localStorage', 'autoBullet') === 'on') out.autoBullet = true;
+    if (read('localStorage', 'shipEscape') === 'on') out.shipEscape = true;
+    const order = read('localStorage', 'turnOrder');
+    if (Rules.LIMITS.turnOrders.includes(order)) out.turnOrder = order;
     return out;
   }
 
@@ -182,6 +187,9 @@
 
     const seq = next.lastEvent?.seq || 0;
     freshEvent = !first && seq > seenSeq ? next.lastEvent : null;
+    // แจ้งเมื่อมีคนอื่นสละยาน
+    const escapes = first ? [] : next.log.filter((e) => e.type === 'escape' && e.seq > seenSeq && e.playerId !== next.you);
+    if (escapes.length) toast(`🛸 ${escapes.map((e) => e.names[e.playerId]).join(', ')} สละยาน!`);
     seenSeq = seq;
 
     if (next.phase === 'placing' && previousPhase !== 'placing') {
@@ -203,14 +211,16 @@
         selected = next.myShots.slice();
         selectedRound = next.round;
       }
-      // ตัดเป้าที่ใช้ไม่ได้แล้ว (เช่น เจ้าของกระดานออกจากห้อง)
-      selected = selected.filter((s) => player(s.target)?.alive);
+      // ตัดเป้าที่ใช้ไม่ได้แล้ว (เช่น เจ้าของกระดานออกจากห้อง) และส่วนที่เกินกระสุนหลังสละยาน
+      selected = selected.filter((s) => player(s.target)?.alive).slice(0, mine.bullets);
+      if (newRound || !escapeOption()?.affordable) escapeMode = false;
+      if (!escapeMode || !escapeOption().targets.includes(escapeCell)) escapeCell = null;
       if (!player(targetView)) targetView = null;
     }
     if (next.phase === 'over' && previousPhase !== 'over') folds.over = true;
     if (previousPhase !== next.phase) window.scrollTo({ top: 0, behavior: 'smooth' });
     // เลื่อนจอตามกระดานที่เพิ่งถูกยิง
-    if (freshEvent?.type === 'shot' && next.phase === 'reveal') scrollAfterRender = '.stage';
+    if (['shot', 'wipe'].includes(freshEvent?.type) && next.phase === 'reveal') scrollAfterRender = '.stage';
     render();
   });
 
@@ -219,6 +229,7 @@
   const isHost = () => state.hostId === state.you;
   const displayName = (p) => (p.isBot ? `🤖 ${p.name}` : p.name);
   const BOT_LEVELS = { easy: 'ง่าย', hard: 'เก่ง' };
+  const TURN_ORDERS = { rotate: 'หมุนเวียน', fastest: 'ส่งก่อนยิงก่อน' };
 
   // ---------- กระดาน ----------
 
@@ -242,7 +253,9 @@
     const vertical = ship.dir === 'v';
     const box = vertical ? `0 0 100 ${length}` : `0 0 ${length} 100`;
     const turn = vertical ? 'transform="translate(100 0) rotate(90)"' : '';
-    const el = h('div', { class: 'ship' }, svg(`<svg viewBox="${box}" aria-hidden="true"><g ${turn}>${SHIP_ART[ship.size]}</g></svg>`));
+    const kind = (ship.gone !== undefined && ' wreck') || (ship.preview && ' preview') || '';
+    const el = h('div', { class: `ship${kind}` }, svg(`<svg viewBox="${box}" aria-hidden="true"><g ${turn}>${SHIP_ART[ship.size]}</g></svg>`));
+    if (ship.gone !== undefined) hideSegment(el, Rules.cellsOf(ship).indexOf(ship.gone), ship);
     el.style.left = `${ship.c * 20}%`;
     el.style.top = `${ship.r * 20}%`;
     el.style.width = `${(vertical ? 1 : ship.size) * 20}%`;
@@ -250,8 +263,17 @@
     return el;
   }
 
+  /** ซากยานที่สละแล้ว: เว้นช่องที่แตกตัวออกไป */
+  function hideSegment(el, index, ship) {
+    const from = `${(index / ship.size) * 100}%`;
+    const to = `${((index + 1) / ship.size) * 100}%`;
+    const mask = `linear-gradient(to ${ship.dir === 'v' ? 'bottom' : 'right'}, #000 ${from}, transparent ${from}, transparent ${to}, #000 ${to})`;
+    el.style.webkitMaskImage = mask;
+    el.style.maskImage = mask;
+  }
+
   /** ตาราง 5×5 พร้อมยานและเครื่องหมาย: overlay(cell) คืน {mark, label, title} หรือ null */
-  function boardGrid({ ships = [], overlay = () => null, onCell, canClick, owner, focusKey = 'place' }) {
+  function boardGrid({ ships = [], overlay = () => null, onCell, canClick, owner, focusKey = 'place', blast = false }) {
     const cells = [];
     for (let cell = 0; cell < Rules.SIZE * Rules.SIZE; cell++) {
       const info = overlay(cell);
@@ -270,7 +292,20 @@
       h('div', { class: 'corner' }),
       h('div', { class: 'cols' }, [1, 2, 3, 4, 5].map((n) => h('span', null, String(n)))),
       h('div', { class: 'rows' }, [...Rules.ROWS].map((r) => h('span', null, r))),
-      h('div', { class: 'sea' }, ships.map(shipShape), h('div', { class: 'cells' }, cells)),
+      h('div', { class: 'sea' }, ships.map(shipShape), h('div', { class: 'cells' }, cells), blast && explosion()),
+    );
+  }
+
+  /** เอฟเฟกต์ระเบิดทั้งกระดาน: ลูกไฟช่องละลูก จุดไม่พร้อมกัน */
+  function explosion() {
+    const count = Rules.SIZE * Rules.SIZE;
+    return h('div', { class: 'blast' },
+      Array.from({ length: count }, (_, cell) => {
+        const fire = h('i', { 'aria-hidden': 'true' });
+        fire.style.animationDelay = `${((cell * 7) % count) * 40}ms`; // สลับลำดับให้ดูสุ่ม
+        return fire;
+      }),
+      h('b', null, '💥 ระเบิด!'),
     );
   }
 
@@ -288,7 +323,8 @@
     const own = p.id === state.you;
     const targeting = state.phase === 'command' && !own && p.alive && me().alive && !me().submitted;
     const shooting = state.phase === 'reveal' && state.current?.shooterId === p.id;
-    const event = freshEvent?.type === 'shot' && freshEvent.target === p.id ? freshEvent : null;
+    const event = ['shot', 'wipe'].includes(freshEvent?.type) && freshEvent.target === p.id ? freshEvent : null;
+    const wiped = event?.type === 'wipe';
 
     const overlay = (cell) => {
       const pendingShot = state.current?.pending.some((s) => s.target === p.id && s.cell === cell);
@@ -308,13 +344,17 @@
     const badge = badgeFor(p);
     let outcome = '';
     if (state.phase === 'over') outcome = state.winnerIds.includes(p.id) ? ' win' : ' lose';
-    const classes = ['board', own && 'own', !p.alive && 'dead', targeting && 'targetable', shooting && 'shooting', event && `struck-${event.result}`];
+    let struck = null;
+    if (event) struck = wiped ? 'wiped' : `struck-${event.result}`;
+    // กระดานที่กำลังระเบิดยังไม่หรี่ จะได้เห็นเอฟเฟกต์ชัด
+    const classes = ['board', own && 'own', !p.alive && !wiped && 'dead', targeting && 'targetable', shooting && 'shooting', struck];
     return h('section', { class: classes.filter(Boolean).join(' '), 'data-player': p.id },
       boardGrid({
         owner: p.name,
         focusKey: `cell-${p.id}`,
         ships: p.ships,
         overlay,
+        blast: wiped,
         onCell: targeting ? (cell) => toggleShot(p.id, cell) : null,
         canClick: (cell) => !p.shots[cell],
       }),
@@ -371,7 +411,8 @@
   }
 
   function pickTarget(id) {
-    targetView = targetView === id ? null : id; // กดคนเดิมซ้ำ = หุบ
+    targetView = targetView === id && !escapeMode ? null : id; // กดคนเดิมซ้ำ = หุบ
+    escapeMode = false;
     if (targetView !== null) scrollAfterRender = '.stage';
     render();
   }
@@ -392,7 +433,7 @@
         miniBoard(p),
         h('span', { class: 'pick-text' },
           h('b', null, displayName(p)),
-          h('small', null, `● ${p.bullets} · ยาน ${p.cellsLeft} ช่อง`),
+          h('small', null, `● ${p.bullets} · ยาน ${p.cellsLeft} ช่อง${p.escaped ? ' 🛸' : ''}`),
           h('small', { class: 'pick-state' }, badgeFor(p) || ''),
         ),
         aimed > 0 && h('em', { class: 'count' }, `เล็ง ${aimed}`));
@@ -404,7 +445,11 @@
     const p = player(targetView);
     if (!p) {
       const canShoot = me().alive && !me().submitted;
-      return h('p', { class: 'prompt' }, canShoot ? '👆 เลือกคนที่จะโจมตี แล้วกระดานจะเปิดขึ้น' : '👆 เลือกผู้เล่นเพื่อดูกระดาน');
+      // ยังไม่มีกระดานเปิดอยู่ เวลานับถอยหลังจึงมาอยู่ในกรอบนี้
+      return h('div', { class: 'prompt' },
+        h('p', null, canShoot ? '👆 เลือกคนที่จะโจมตี แล้วกระดานจะเปิดขึ้น' : '👆 เลือกผู้เล่นเพื่อดูกระดาน'),
+        h('p', null, `รอบที่ ${state.round} · `, timer()),
+      );
     }
     return h('section', { class: 'panel stage' },
       h('div', { class: 'stage-head' },
@@ -421,6 +466,73 @@
     targetView = null;
     scrollAfterRender = '.picker';
     render();
+  }
+
+  // ---------- สละยาน ----------
+
+  /** ตอนนี้สละยานได้ไหม คืน { targets, affordable } หรือ null ถ้ายังไม่เข้าเงื่อนไข */
+  function escapeOption() {
+    const mine = me();
+    if (state.phase !== 'command' || !state.settings.shipEscape || !mine.alive || mine.submitted) return null;
+    if (!Rules.escapableShip(mine.ships, mine.shots)) return null;
+    const targets = Rules.escapeTargets(mine.ships, mine.shots);
+    return targets.length ? { targets, affordable: mine.bullets >= state.limits.escapeCost } : null;
+  }
+
+  function setEscapeMode(on) {
+    escapeMode = on;
+    escapeCell = null;
+    scrollAfterRender = on || targetView !== null ? '.stage' : '.picker';
+    render();
+  }
+
+  function escapeStage() {
+    const mine = me();
+    const { targets } = escapeOption();
+    const preview = escapeCell !== null
+      && { size: 1, r: Math.floor(escapeCell / Rules.SIZE), c: escapeCell % Rules.SIZE, dir: 'h', preview: true };
+    return h('section', { class: 'panel stage escaping' },
+      h('div', { class: 'stage-head' },
+        h('h2', null, '🛸 เลือกช่องหนี'),
+        timer(),
+        h('button', { type: 'button', class: 'close', 'data-focus': 'escape-cancel', onclick: () => setEscapeMode(false) }, 'ยกเลิก ✕'),
+      ),
+      h('section', { class: 'board own' }, boardGrid({
+        owner: mine.name,
+        focusKey: 'escape',
+        ships: preview ? [...mine.ships, preview] : mine.ships,
+        overlay: (cell) => (mine.shots[cell] ? { mark: mine.shots[cell], title: mine.shots[cell] === 'hit' ? 'โดนเรือ' : 'ยิงพลาด' } : null),
+        onCell: (cell) => { escapeCell = cell; render(); },
+        canClick: (cell) => targets.includes(cell),
+      })),
+    );
+  }
+
+  function escapeBar() {
+    const cost = state.limits.escapeCost;
+    return h('div', { class: 'actions' },
+      h('span', null, escapeCell === null ? 'กดช่องสีเขียวที่จะให้ยานเล็กหนีไป' : `หนีไปช่อง ${Rules.cellName(escapeCell)}`),
+      h('button', {
+        type: 'button',
+        class: 'primary',
+        disabled: escapeCell === null,
+        onclick: () => send('escape', { cell: escapeCell }, () => toast('🛸 ยานเล็กหนีไปแล้ว')),
+      }, `ยืนยันสละยาน (−${cost} นัด)`),
+    );
+  }
+
+  /** ปุ่มเริ่มสละยานในแถบคำสั่ง */
+  function escapeButton() {
+    const option = escapeOption();
+    if (!option) return null;
+    const cost = state.limits.escapeCost;
+    return h('button', {
+      type: 'button',
+      class: 'escape',
+      'data-focus': 'escape',
+      disabled: !option.affordable,
+      onclick: () => setEscapeMode(true),
+    }, option.affordable ? `🛸 สละยานหนี (−${cost} นัด)` : `🛸 สละยานได้เมื่อมี ${cost} นัด`);
   }
 
   /** รายการช่องที่เลือกไว้ทุกกระดาน (เพราะเปิดดูได้ทีละคน) กดเพื่อยกเลิกได้ก่อนส่ง */
@@ -463,23 +575,16 @@
     const opened = state.log.filter((e) => e.type === 'open' && e.shooterId === shooterId).pop()?.seq ?? Infinity;
     const fired = state.log.filter((e) => e.type === 'shot' && e.shooterId === shooterId && e.seq > opened);
     const { pending } = state.current;
-    const targetId = last.type === 'shot' ? last.target : pending[0]?.target ?? fired[fired.length - 1]?.target;
+    const targetId = ['shot', 'wipe'].includes(last.type) ? last.target : pending[0]?.target ?? fired[fired.length - 1]?.target;
     const target = player(targetId);
 
     const side = (label, id, kind) => h('span', { class: `who ${kind}` }, h('small', null, label), h('b', null, nameOf(id)));
-    const chip = (shot, kind, note) => h('span', { class: `chip ${kind}` }, `${nameOf(shot.target)} ${Rules.cellName(shot.cell)} ${note}`);
 
     return h('section', { class: 'panel stage' },
       h('div', { class: 'versus' },
         side('ผู้ยิง', shooterId, 'shooter'),
         h('span', { class: 'arrow', 'aria-hidden': 'true' }, '➜'),
         target && side('เป้าหมาย', targetId, 'victim'),
-      ),
-      h('div', { class: 'chips' },
-        fired.map((s) => chip(s, s.result, s.result === 'hit'
-          ? `💥 โดน${s.sunk ? ' · เรือจม' : ''}${s.eliminated ? ' · ตกรอบ' : ''}`
-          : '✖ พลาด')),
-        pending.map((s) => chip(s, 'wait', '…')),
       ),
       target && playerBoard(target),
     );
@@ -566,11 +671,17 @@
     );
   }
 
-  /** สวิตช์เพิ่มกระสุนอัตโนมัติ ใช้ทั้งหน้าตั้งค่าและห้องรอ */
-  function autoBulletSwitch(checked, attrs) {
+  /** สวิตช์ตัวเลือกของห้อง ใช้ทั้งหน้าตั้งค่าและห้องรอ */
+  const SWITCHES = {
+    autoBullet: ['เพิ่มกระสุน 1 นัดทุกรอบ', 'ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้เพิ่มอัตโนมัติ'],
+    shipEscape: ['ลูกเล่นสละยาน', `ยานใหญ่โดน 2 ช่อง จ่าย ${Rules.LIMITS.escapeCost} นัดให้ช่องที่เหลือหนีไปที่ใหม่`],
+  };
+
+  function settingSwitch(key, checked, attrs) {
+    const [label, help] = SWITCHES[key];
     return h('label', { class: 'setting switch' },
-      h('span', null, 'เพิ่มกระสุน 1 นัดทุกรอบ', h('small', null, 'ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้เพิ่มอัตโนมัติ')),
-      h('input', { type: 'checkbox', checked, ...attrs }),
+      h('span', null, label, h('small', null, help)),
+      h('input', { type: 'checkbox', 'data-setting': key, checked, ...attrs }),
     );
   }
 
@@ -586,9 +697,10 @@
       name.element,
       select('startBullets', 'กระสุนเริ่มต้นของห้องที่ฉันสร้าง', bulletChoices(), (v) => `${v} นัด`),
       select('commandSeconds', 'เวลาเขียนคำสั่งยิง', Rules.LIMITS.commandSeconds, (v) => `${v} วินาที`),
-      autoBulletSwitch(current.autoBullet, {
-        onchange: (e) => write('localStorage', 'autoBullet', e.target.checked ? 'on' : null),
-      }),
+      select('turnOrder', 'ลำดับการยิง', Rules.LIMITS.turnOrders, (v) => TURN_ORDERS[v]),
+      Object.keys(SWITCHES).map((key) => settingSwitch(key, current[key], {
+        onchange: (e) => write('localStorage', key, e.target.checked ? 'on' : null),
+      })),
       h('label', { class: 'setting switch' }, 'เอฟเฟกต์เคลื่อนไหว', h('input', {
         type: 'checkbox',
         checked: read('localStorage', 'effects') !== 'off',
@@ -639,13 +751,15 @@
       h('ol', null,
         h('li', null, 'เล่น 2–8 คน คนละ 1 กระดาน 5×5 วางเรือ 4 ลำ (ขนาด 3, 2, 1, 1 ช่อง) ตรงไหนก็ได้'),
         h('li', null, 'ช่วงสั่งยิง: ทุกคนเลือกช่องบนกระดานคนอื่นแบบลับๆ จะยิงกี่นัดก็ได้ตามกระสุนที่มี หรือเก็บไว้ก็ได้'),
-        h('li', null, 'ช่วงเปิดคำสั่ง: เปิดทีละคน'),
+        h('li', null, 'ช่วงเปิดคำสั่ง: เปิดทีละคน ปกติผลัดกันเริ่มทีละคนทุกรอบ หัวห้องเลือกแบบ "ส่งก่อนยิงก่อน" ได้'),
+        h('li', null, 'ถ้าคำสั่งที่เปิดอยู่เล็งครบทุกช่องที่เหลือของกระดานใด กระดานนั้นระเบิดและตกรอบ ไม่ต้องยิงทีละนัด'),
         h('li', null, h('b', null, 'ยิงพลาด'), ' กระสุนนัดนั้นเป็นของเจ้าของกระดานทันที'),
         h('li', null, h('b', null, 'ยิงโดน'), ' กระสุนนัดนั้นหายไปจากเกม'),
         h('li', null, 'ยิงช่องที่เพิ่งถูกคนอื่นยิงไปก่อนในรอบเดียวกัน นับว่าพลาด'),
-        h('li', null, 'เรือจมครบทุกลำ = ตกรอบ คนสุดท้ายที่รอดเป็นผู้ชนะ'),
+        h('li', null, 'เรือจมครบทุกลำ = ตกรอบ นัดที่ยังรอยิงกระดานนั้นจะถูกข้าม คนสุดท้ายที่รอดเป็นผู้ชนะ'),
         h('li', null, 'ถ้ากระสุนหมดทุกคน หรือไม่มีใครยิง 3 รอบติด คนที่เหลือช่องเรือมากที่สุดชนะ'),
         h('li', null, 'ถ้าห้องเปิด "เพิ่มกระสุน 1 นัดทุกรอบ" ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้กระสุนเพิ่มคนละ 1 นัด'),
+        h('li', null, `ถ้าห้องเปิด "สละยาน": ยานใหญ่โดน 2 ช่อง จ่าย ${Rules.LIMITS.escapeCost} นัดตอนวางคำสั่ง ให้ช่องที่เหลือหนีไปช่องว่างที่ยังไม่ถูกยิง`),
         h('li', null, 'หัวห้องเพิ่มบอทได้ บอทเห็นข้อมูลเท่าผู้เล่นคนหนึ่ง ไม่รู้ตำแหน่งเรือที่ซ่อนอยู่'),
       ),
     );
@@ -664,10 +778,11 @@
     const link = `${location.origin}${location.pathname}?room=${state.code}`;
     const host = isHost();
 
-    const select = (key, label, values, format) => h('label', { class: 'setting' }, label,
+    const select = (key, label, values, format, parse = Number) => h('label', { class: 'setting' }, label,
       h('select', {
         disabled: !host,
-        onchange: (e) => send('settings', { [key]: Number(e.target.value) }),
+        'data-focus': `setting-${key}`,
+        onchange: (e) => send('settings', { [key]: parse(e.target.value) }),
       }, values.map((v) => h('option', { value: v, selected: v === settings[key] }, format(v)))),
     );
     const enough = players.length >= limits.minPlayers;
@@ -701,11 +816,12 @@
       !settings.autoBullet && settings.startBullets < Rules.DEFAULT_SETTINGS.startBullets
         && h('p', { class: 'note' }, 'กระสุนน้อย เกมมักจบเพราะกระสุนหมดก่อนเหลือผู้รอดคนเดียว'),
       select('commandSeconds', 'เวลาเขียนคำสั่งยิง', limits.commandSeconds, (v) => `${v} วินาที`),
-      autoBulletSwitch(settings.autoBullet, {
+      select('turnOrder', 'ลำดับการยิง', limits.turnOrders, (v) => TURN_ORDERS[v], String),
+      Object.keys(SWITCHES).map((key) => settingSwitch(key, settings[key], {
         disabled: !host,
-        'data-focus': 'auto-bullet',
-        onchange: (e) => send('settings', { autoBullet: e.target.checked }),
-      }),
+        'data-focus': `setting-${key}`,
+        onchange: (e) => send('settings', { [key]: e.target.checked }),
+      })),
       host
         ? h('button', { type: 'button', class: 'primary', disabled: !enough, onclick: () => send('start') }, enough ? 'เริ่มเกม' : `รอผู้เล่นอย่างน้อย ${limits.minPlayers} คน`)
         : h('p', { class: 'muted' }, 'รอหัวห้องกดเริ่มเกม…'),
@@ -828,12 +944,15 @@
       case 'open': return `เปิดคำสั่งของ ${name(event.shooterId)} — ยิง ${event.count} นัด`;
       case 'left': return `${name(event.playerId)} ออกจากเกม`;
       case 'over': return 'จบเกม';
+      case 'escape': return `🛸 ${name(event.playerId)} สละยาน ยานเล็กแตกตัวหนีจากยานใหญ่ (จ่าย ${state.limits.escapeCost} นัด)`;
+      case 'wipe': return `💥 ${name(event.shooterId)} เล็งครบทุกช่องของ ${name(event.target)} — ระเบิดทั้งกระดาน ${name(event.target)} ตกรอบ`;
       case 'shot': {
         let text = `${name(event.shooterId)} ยิง ${name(event.target)} ช่อง ${Rules.cellName(event.cell)} — `;
         if (event.result === 'hit') {
           text += '💥 โดน!';
           if (event.sunk) text += ` เรือขนาด ${event.sunk} จม`;
           if (event.eliminated) text += ` ${name(event.target)} ตกรอบ`;
+          if (event.skipped) text += ` (ข้ามอีก ${event.skipped} นัดที่เล็งกระดานนี้)`;
         } else {
           text += event.repeat ? 'ช่องซ้ำ นับว่าพลาด' : 'พลาด';
           if (event.transferred) text += ` กระสุนเป็นของ ${name(event.target)}`;
@@ -844,26 +963,8 @@
     }
   }
 
-  function statusBar() {
-    if (state.phase === 'reveal') return null; // ช่วงเปิดคำสั่ง แถบลำดับผู้ยิงกับกระดานบอกครบแล้ว
-    const mine = me();
-    if (state.phase === 'command') {
-      const waiting = state.players.filter((p) => p.alive && !p.submitted);
-      let title = `รอบที่ ${state.round} · เขียนคำสั่งยิง`;
-      let hint = targetView === null ? 'เลือกคนที่จะโจมตี' : 'กดช่องบนกระดานเพื่อเล็ง เปลี่ยนคนได้ตลอด';
-      if (!mine.alive) hint = 'คุณตกรอบแล้ว รอดูต่อได้เลย';
-      else if (mine.submitted) hint = `รอ ${waiting.map((p) => p.name).join(', ')}`;
-      else if (mine.bullets === 0) hint = 'คุณไม่มีกระสุนในรอบนี้';
-      const refilled = state.settings.autoBullet && state.round > 1 && mine.alive;
-      return h('div', { class: 'status' },
-        h('div', null,
-          h('strong', null, title),
-          refilled && h('em', { class: 'refill' }, '● +1 กระสุน'),
-          h('p', null, hint),
-        ),
-        timer());
-    }
-    // จบเกม
+  /** แถบประกาศผู้ชนะ มีเฉพาะตอนจบเกม ช่วงสั่งยิงและเปิดคำสั่งดูจากกระดานได้เลย */
+  function winnerBar() {
     const winners = state.winnerIds.map((id) => player(id)?.name).filter(Boolean);
     return h('div', { class: 'status over' },
       h('div', null,
@@ -943,11 +1044,13 @@
 
   function actionBar() {
     const mine = me();
-    if (state.phase !== 'command' || !mine.alive || mine.bullets === 0) return null;
-    if (mine.submitted) {
-      return h('div', { class: 'actions' }, aimList(), h('span', null, `✓ ส่งคำสั่งแล้ว (${selected.length} นัด)`));
-    }
+    const notice = (text) => h('div', { class: 'actions' }, aimList(), h('span', null, text));
+    if (!mine.alive) return notice('คุณตกรอบแล้ว รอดูต่อได้เลย');
+    if (mine.bullets === 0) return notice('คุณไม่มีกระสุนในรอบนี้');
+    if (mine.submitted) return notice(`✓ ส่งคำสั่งแล้ว (${selected.length} นัด) รอคนอื่น`);
+    const refilled = state.settings.autoBullet && state.round > 1;
     return h('div', { class: 'actions' },
+      refilled && h('em', { class: 'refill' }, '+1 กระสุน'), // ติดมุมกรอบ ไม่กินที่ปุ่ม
       aimList(),
       h('div', { class: 'actions-row' },
         h('span', null, `เล็งแล้ว ${selected.length}/${mine.bullets} นัด`),
@@ -959,6 +1062,7 @@
         h('button', { type: 'button', class: 'primary', onclick: () => send('submit', { shots: selected }) },
           selected.length ? `ส่งคำสั่ง ${selected.length} นัด` : 'ไม่ยิงรอบนี้'),
       ),
+      escapeButton(),
     );
   }
 
@@ -976,7 +1080,8 @@
 
     let body;
     if (state.phase === 'command') {
-      body = [targetPicker(ordered), targetStage(), actionBar(), ownBoard()];
+      const aiming = escapeMode ? [escapeStage(), escapeBar()] : [targetStage(), actionBar()];
+      body = [targetPicker(ordered), ...aiming, ownBoard()];
     } else if (state.phase === 'reveal') {
       body = [turnStrip(), revealStage(), ownBoard(), fold('all', 'กระดานทั้งหมด', allBoards)];
     } else {
@@ -984,8 +1089,9 @@
     }
 
     const crowded = state.players.length >= 5 ? ' crowded' : '';
-    return h('div', { class: `game phase-${state.phase}${crowded}` },
-      statusBar(),
+    const extra = state.phase === 'command' && !escapeMode && escapeOption() ? ' escape-ready' : '';
+    return h('div', { class: `game phase-${state.phase}${crowded}${extra}` },
+      state.phase === 'over' && winnerBar(),
       body,
       fold('log', '📜 บันทึกเกม', () => h('div', { class: 'log' },
         h('ul', null, state.log.slice().reverse().map((e) => h('li', { class: e.type }, describe(e, e.names)))),

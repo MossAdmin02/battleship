@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Game } = require('../server/game');
 const Rules = require('../public/shared');
+const Bot = require('../server/bot');
 
 // A1-A3, B1-B2, C1, D1  (ช่องว่าง เช่น E5 = 24)
 const FLEET = [
@@ -340,6 +341,329 @@ test('จำลองเกมสุ่มแบบเพิ่มกระส�
     assert.notEqual(game.winReason, 'ammo');
     assert.ok(game.winnerIds.length >= 1);
   }
+});
+
+const ALL_CELLS = Array.from({ length: 25 }, (_, cell) => cell);
+
+/** ส่งคำสั่งตามลำดับที่กำหนด แล้วคืนชื่อผู้ยิงตามลำดับที่จะเปิด */
+function orderOf(game, ...entries) {
+  for (const [player, shots] of entries) game.submit(player.id, shots);
+  return game.order.map((id) => game.player(id).name);
+}
+
+test('ลำดับการยิง: ค่าเริ่มต้นหมุนเวียน และรับเฉพาะค่าที่มี', () => {
+  const game = new Game('ROOM');
+  const a = game.addPlayer('a');
+  assert.equal(game.settings.turnOrder, 'rotate');
+  assert.throws(() => game.updateSettings(a.id, { turnOrder: 'random' }), /ลำดับการยิง/);
+  game.updateSettings(a.id, { turnOrder: 'fastest' });
+  assert.equal(game.view(a.id).settings.turnOrder, 'fastest');
+});
+
+test('หมุนเวียน: เวลากดส่งไม่มีผล และคนเริ่มเลื่อนไปคนถัดไปทุกรอบ', () => {
+  const { game, players: [a, b, c] } = setup(3, { startBullets: 10 });
+  const expected = [['P1', 'P2', 'P3'], ['P2', 'P3', 'P1'], ['P3', 'P1', 'P2'], ['P1', 'P2', 'P3']];
+  expected.forEach((order, round) => {
+    assert.deepEqual(orderOf(game, [c, at(a, 20 + round)], [b, at(c, 20 + round)], [a, at(b, 20 + round)]), order);
+    reveal(game);
+  });
+});
+
+test('หมุนเวียน: มีคนตกรอบแล้วไม่มีใครได้เริ่มสองรอบติด', () => {
+  const { game, players: [a, b, c, d] } = setup(4, { startBullets: 10, autoBullet: true });
+  const starters = [];
+  game.submit(a.id, at(b, ...SHIP_CELLS)); // B ตกรอบตั้งแต่รอบแรก
+  for (const p of [b, c, d]) game.submit(p.id, []);
+  reveal(game);
+  assert.equal(b.alive, false);
+  for (let round = 0; round < 5; round++) {
+    starters.push(game.player(game.starterId).name);
+    const alive = [a, c, d];
+    alive.forEach((p, i) => game.submit(p.id, at(alive[(i + 1) % 3], 20 + round)));
+    reveal(game);
+  }
+  assert.deepEqual(starters, ['P3', 'P4', 'P1', 'P3', 'P4']);
+});
+
+test('ส่งก่อนยิงก่อน: เรียงตามเวลาส่ง คนหมดเวลาต่อท้าย', () => {
+  const { game, players: [a, b, c] } = setup(3, { startBullets: 10, turnOrder: 'fastest' });
+  assert.deepEqual(orderOf(game, [c, at(a, 20)], [a, at(b, 20)], [b, at(c, 20)]), ['P3', 'P1', 'P2']);
+  reveal(game);
+
+  // รอบ 2 (หมุนเวียนจะเริ่มที่ P2): P3 กดส่ง ที่เหลือหมดเวลา
+  game.setDraft(a.id, at(b, 21));
+  game.setDraft(b.id, at(c, 21));
+  game.submit(c.id, at(a, 21));
+  game.lockCommands();
+  assert.deepEqual(game.order, [c.id, b.id, a.id]);
+  reveal(game);
+
+  // คนที่ส่งว่างไม่อยู่ในลำดับ และลำดับของรอบก่อนไม่ค้าง
+  assert.deepEqual(orderOf(game, [b, at(a, 22)], [c, []], [a, at(b, 22)]), ['P2', 'P1']);
+});
+
+test('เล็งครบทุกช่อง: ระเบิดทั้งกระดานในจังหวะเดียว แล้วจังหวะถัดไปจึงจบเกม', () => {
+  const { game, players: [a, b] } = setup();
+  a.bullets = 25;
+  game.submit(a.id, at(b, ...ALL_CELLS));
+  game.submit(b.id, []);
+  game.step();
+  assert.equal(game.lastEvent.type, 'open');
+  game.step();
+  assert.deepEqual([game.lastEvent.type, game.lastEvent.target, game.lastEvent.count], ['wipe', b.id, 25]);
+  assert.equal(game.phase, 'reveal', 'ยังไม่จบ ให้เห็นระเบิดก่อน');
+  assert.equal(b.alive, false);
+  assert.deepEqual([a.bullets, b.bullets], [0, 0]);
+  assert.ok(ALL_CELLS.every((cell) => b.shots[cell]));
+  game.step();
+  assert.equal(game.phase, 'over');
+  assert.deepEqual(game.winnerIds, [a.id]);
+});
+
+test('เล็งครบรวมช่องที่ยิงไปแล้วก็ระเบิด / ขาดหนึ่งช่องยังยิงทีละนัด', () => {
+  const full = setup(2, { startBullets: 10 });
+  const [a, b] = full.players;
+  for (const cell of ALL_CELLS.slice(10)) b.shots[cell] = SHIP_CELLS.includes(cell) ? 'hit' : 'miss';
+  full.game.submit(a.id, at(b, ...ALL_CELLS.slice(0, 10)));
+  full.game.submit(b.id, []);
+  full.game.step();
+  full.game.step();
+  assert.equal(full.game.lastEvent.type, 'wipe');
+
+  const partial = setup(2);
+  const [c, d] = partial.players;
+  c.bullets = 24;
+  partial.game.submit(c.id, at(d, ...ALL_CELLS.slice(0, 24)));
+  partial.game.submit(d.id, []);
+  partial.game.step();
+  partial.game.step();
+  assert.equal(partial.game.lastEvent.type, 'shot');
+});
+
+test('ระเบิดแล้วนัดของคนที่ยังไม่ถึงคิวถูกใช้ไปด้วย และคำสั่งของคนที่ระเบิดยังยิง', () => {
+  const { game, players: [a, b, c] } = setup(3);
+  a.bullets = 25;
+  game.submit(a.id, at(b, ...ALL_CELLS));
+  game.submit(b.id, at(c, 24));
+  game.submit(c.id, [...at(b, 0), ...at(a, 24)]);
+  game.step();
+  game.step();
+  assert.equal(game.lastEvent.type, 'wipe');
+  assert.equal(c.bullets, 2, 'นัดของ C ที่เล็ง B ถูกใช้ไปแล้ว');
+  reveal(game);
+  assert.equal(c.shots[24], 'miss', 'คำสั่งของ B ยังยิง');
+  assert.equal(a.shots[24], 'miss');
+  assert.equal(b.bullets, 0);
+  assert.equal(game.log.filter((e) => e.type === 'shot' && e.target === b.id).length, 0, 'ไม่ยิงใส่กระดานที่ระเบิดทีละนัด');
+});
+
+test('กระดานอื่นที่ต้องตกรอบก่อนในคำสั่งเดียวกัน ยังตกรอบก่อน', () => {
+  const { game, players: [a, b, c] } = setup(3);
+  a.bullets = 40;
+  game.submit(a.id, [...at(c, ...SHIP_CELLS), ...at(b, ...ALL_CELLS)]);
+  game.submit(b.id, []);
+  game.submit(c.id, []);
+  reveal(game);
+  const order = game.log.filter((e) => e.eliminated || e.type === 'wipe').map((e) => e.target);
+  assert.deepEqual(order, [c.id, b.id]);
+  assert.deepEqual(game.winnerIds, [a.id]);
+});
+
+test('จำลองเกมสุ่ม: ผลเมื่อระเบิดกระดานต้องตรงกับยิงทีละนัด', () => {
+  let wipes = 0;
+  for (let n = 0; n < 600; n++) {
+    let seed = n + 1;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const count = 2 + (n % 4);
+    const build = () => {
+      const game = new Game('SIM');
+      for (let i = 0; i < count; i++) game.addPlayer(`s${i}`);
+      game.updateSettings(1, { startBullets: 10, autoBullet: true });
+      game.start(1);
+      for (const p of game.players) game.placeShips(p.id, FLEET);
+      return game;
+    };
+    const fast = build();
+    const slow = build();
+    slow.findCoveredBoard = () => null;
+    // กระดานที่ตกรอบแล้วไม่เทียบเครื่องหมาย (ระเบิดทำเครื่องหมายครบ ส่วนการข้ามนัดไม่ทำ)
+    const summary = (g) => g.players.map((p) => [p.alive, p.bullets, p.alive ? p.shots : null]);
+
+    for (let round = 0; fast.phase !== 'over'; round++) {
+      assert.ok(round < 500, 'เกมไม่จบ');
+      for (const p of fast.players.filter((x) => x.alive && !x.submitted)) {
+        if (fast.phase !== 'command') break;
+        // ส่วนใหญ่ทุ่มใส่กระดานเดียว บางครั้งกระจายหลายกระดาน
+        const victims = fast.players.filter((v) => v.alive && v !== p);
+        const focus = victims[Math.floor(random() * victims.length)];
+        const shots = (random() < 0.7 ? [focus] : victims)
+          .flatMap((v) => ALL_CELLS.filter((cell) => !v.shots[cell]).map((cell) => ({ target: v.id, cell })))
+          .map((shot) => [random(), shot])
+          .sort((x, y) => x[0] - y[0])
+          .map(([, shot]) => shot)
+          .slice(0, p.bullets);
+        slow.submit(p.id, shots);
+        fast.submit(p.id, shots);
+      }
+      while (fast.phase === 'reveal') {
+        fast.step();
+        if (fast.lastEvent.type === 'wipe') wipes++;
+      }
+      reveal(slow);
+      assert.equal(fast.phase, slow.phase, `เกม ${n} รอบ ${round}`);
+      if (fast.phase !== 'over') assert.deepEqual(summary(fast), summary(slow), `เกม ${n} รอบ ${round}`);
+    }
+    assert.deepEqual([fast.winnerIds, fast.winReason], [slow.winnerIds, slow.winReason], `เกม ${n}`);
+    assert.deepEqual(fast.players.map((p) => p.alive), slow.players.map((p) => p.alive), `เกม ${n}`);
+  }
+  assert.ok(wipes > 100, `ระเบิดน้อยเกินไปจนตรวจไม่ได้ (${wipes})`);
+});
+
+test('กระดานตกรอบแล้ว ข้ามนัดที่ยังรอยิงใส่กระดานนั้น', () => {
+  const { game, players: [a, b, c] } = setup(3, { startBullets: 10 });
+  game.submit(a.id, [...at(b, ...SHIP_CELLS), ...at(b, 24), ...at(c, 24)]); // นัดหลังเรือจมครบต้องถูกข้าม
+  game.submit(b.id, []);
+  game.submit(c.id, [...at(b, 20, 21), ...at(a, 24)]);
+  reveal(game);
+
+  const shots = game.log.filter((e) => e.type === 'shot');
+  const killed = shots.findIndex((e) => e.eliminated);
+  assert.equal(shots[killed].skipped, 3, 'ของ A หนึ่งนัด และของ C สองนัด');
+  assert.ok(shots.slice(killed + 1).every((e) => e.target !== b.id));
+  assert.equal(b.shots[24], undefined);
+  assert.equal(b.shots[20], undefined);
+  assert.equal(c.shots[24], 'miss', 'นัดใส่คนอื่นยังยิงตามปกติ');
+  assert.equal(a.shots[24], 'miss');
+  assert.equal(a.bullets, 10 - 9 + 1); // ใช้ 9 นัด ได้คืน 1 จากที่ C ยิงพลาด
+  assert.equal(c.bullets, 10 - 3 + 1);
+});
+
+test('คิวที่เหลือแต่นัดใส่กระดานที่ตกรอบ ถูกข้ามไปทั้งคิว', () => {
+  const { game, players: [a, b, c] } = setup(3, { startBullets: 10 });
+  game.submit(a.id, at(b, ...SHIP_CELLS));
+  game.submit(b.id, []);
+  game.submit(c.id, at(b, 24));
+  reveal(game);
+  assert.deepEqual(game.log.filter((e) => e.type === 'open').map((e) => e.shooterId), [a.id]);
+  assert.equal(c.bullets, 9);
+  assert.equal(game.phase, 'command');
+});
+
+/** เกมเปิดลูกเล่นสละยาน โดยยานใหญ่ของ B (ช่อง 0-2) โดนแล้ว 2 ช่อง */
+function escapeSetup(settings = {}) {
+  const result = setup(2, { startBullets: 10, shipEscape: true, ...settings });
+  Object.assign(result.players[1].shots, { 0: 'hit', 1: 'hit' });
+  return result;
+}
+
+test('สละยาน: ช่องที่เหลือหนีไปที่ใหม่ จ่าย 4 นัด จำนวนช่องยานเท่าเดิม', () => {
+  const { game, players: [a, b] } = escapeSetup();
+  game.escape(b.id, 24);
+  assert.equal(b.bullets, 6);
+  assert.equal(game.shipCellsLeft(b), 5);
+  assert.throws(() => game.escape(b.id, 23), /โดน 2 ช่อง/, 'ใช้ได้ครั้งเดียว');
+
+  // นัดที่เล็งช่องเดิมพลาด ยานที่หนีไปต้องยิงช่องใหม่จึงโดน
+  game.submit(a.id, at(b, 2, 24));
+  game.submit(b.id, []);
+  reveal(game);
+  assert.deepEqual([b.shots[2], b.shots[24]], ['miss', 'hit']);
+  assert.equal(b.alive, true);
+  game.submit(a.id, at(b, ...SHIP_CELLS.filter((cell) => cell > 2)));
+  game.submit(b.id, []);
+  reveal(game);
+  assert.equal(b.alive, false, 'ตกรอบเมื่อยานทุกลำรวมลำที่หนีจมครบ');
+});
+
+test('สละยาน: เงื่อนไขที่ใช้ไม่ได้', () => {
+  const off = escapeSetup({ shipEscape: false });
+  assert.throws(() => off.game.escape(off.players[1].id, 24), /ไม่ได้เปิด/);
+
+  const { game, players: [a, b] } = escapeSetup();
+  assert.throws(() => game.escape(a.id, 24), /โดน 2 ช่อง/, 'ยังไม่โดน');
+  for (const cell of [0, 2, SHIP_CELLS[3], -1, 25, 1.5, '24', undefined]) {
+    assert.throws(() => game.escape(b.id, cell), /ช่องนี้ไม่ได้/, `ช่อง ${cell}`);
+  }
+  b.shots[24] = 'miss';
+  assert.throws(() => game.escape(b.id, 24), /ช่องนี้ไม่ได้/, 'ช่องที่ถูกยิงแล้ว');
+  b.shots[2] = 'hit';
+  assert.throws(() => game.escape(b.id, 23), /โดน 2 ช่อง/, 'ยานใหญ่จมแล้ว');
+  delete b.shots[2];
+  b.bullets = 3;
+  assert.throws(() => game.escape(b.id, 23), /กระสุน/);
+  b.bullets = 10;
+  game.submit(b.id, []);
+  assert.throws(() => game.escape(b.id, 23), /ส่งคำสั่ง/);
+  game.submit(a.id, at(b, 20));
+  assert.throws(() => game.escape(b.id, 23), /ช่วงวางคำสั่ง/);
+  assert.throws(() => game.updateSettings(a.id, { shipEscape: true }), /ห้องรอ/);
+});
+
+test('สละยาน: คนอื่นรู้ตอนเปิดคำสั่ง และไม่เห็นตำแหน่ง', () => {
+  const { game, players: [a, b] } = escapeSetup();
+  const seen = () => game.view(a.id).players[1];
+  game.escape(b.id, 24);
+  assert.deepEqual([seen().bullets, seen().escaped, seen().ships.length], [10, false, 0]);
+  assert.ok(!game.view(a.id).log.some((e) => e.type === 'escape'));
+  assert.deepEqual([game.view(b.id).players[1].bullets, game.view(b.id).players[1].escaped], [6, true]);
+
+  game.submit(a.id, at(b, 20));
+  game.submit(b.id, []);
+  assert.ok(game.view(a.id).log.some((e) => e.type === 'escape' && e.playerId === b.id));
+  assert.deepEqual([seen().bullets, seen().escaped], [6, true]);
+  assert.deepEqual(seen().ships, [], 'ซากยานและยานที่หนีไม่ถูกส่งให้คนอื่น');
+  assert.ok(!JSON.stringify(game.view(a.id)).includes('gone'));
+  reveal(game);
+  assert.equal(seen().escaped, true);
+});
+
+test('สละยาน: คำสั่งที่ร่างไว้ถูกตัดตามกระสุน และกระสุนหมดจะส่งให้เอง', () => {
+  const { game, players: [a, b] } = escapeSetup();
+  b.bullets = 6;
+  game.setDraft(b.id, at(a, 20, 21, 22, 23, 24));
+  game.escape(b.id, 24);
+  assert.deepEqual(b.draft.map((s) => s.cell), [20, 21]);
+  assert.equal(b.submitted, false);
+
+  const broke = escapeSetup();
+  broke.players[1].bullets = 4;
+  broke.game.escape(broke.players[1].id, 24);
+  assert.equal(broke.players[1].submitted, true);
+  broke.game.submit(broke.players[0].id, []);
+  assert.equal(broke.game.phase, 'reveal');
+});
+
+test('สละยาน: บอทใช้ได้ และเกมที่มีแต่บอทจบเสมอ', () => {
+  let escapes = 0;
+  for (let n = 0; n < 150; n++) {
+    let seed = n + 1;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const game = new Game('SIM', { random });
+    const host = game.addPlayer('h');
+    for (let i = 0; i < 1 + (n % 4); i++) game.addBot(host.id, i % 2 ? 'easy' : 'hard');
+    Object.assign(host, { isBot: true, level: 'hard' });
+    game.updateSettings(host.id, { shipEscape: true, autoBullet: n % 2 === 0 });
+    game.start(host.id);
+    game.autoPlace();
+    for (let guard = 0; game.phase !== 'over'; guard++) {
+      assert.ok(guard < 5000, 'เกมไม่จบ');
+      if (game.phase === 'reveal') { game.step(); continue; }
+      const bot = game.pendingBots()[0];
+      // ช่องที่มียานจริงและยังไม่ถูกยิง บอทต้องคิดว่ามีโอกาสโดนเสมอ
+      const view = game.view(bot.id);
+      // ยกเว้นกระดานที่เพิ่งสละยานในรอบนี้ ซึ่งยังเป็นความลับอยู่
+      const known = (p) => p.id !== bot.id && p.alive && game.player(p.id).escapedRound !== game.round;
+      for (const enemy of view.players.filter(known)) {
+        const chances = Bot.hitChances(enemy);
+        for (const cell of game.player(enemy.id).ships.flatMap(Rules.liveCells)) {
+          if (!enemy.shots[cell]) assert.ok(chances[cell] > 0, `เกม ${n} ช่อง ${cell} โอกาสเป็นศูนย์`);
+        }
+      }
+      game.botAct(bot.id);
+    }
+    escapes += game.players.filter((p) => p.escapedRound !== null).length;
+  }
+  assert.ok(escapes > 50, `บอทใช้น้อยเกินไป (${escapes})`);
 });
 
 test('จำลองเกมสุ่มจำนวนมาก ต้องจบเสมอและกระสุนไม่เพิ่ม', () => {

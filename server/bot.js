@@ -9,6 +9,12 @@ const GOOD_CHANCE = 0.45; // บอทเก่งยิงทุกช่อง
 
 const toMask = (ship) => Rules.cellsOf(ship).reduce((mask, cell) => mask | (1 << cell), 0);
 
+function countBits(mask) {
+  let count = 0;
+  for (let bits = mask; bits; bits &= bits - 1) count++;
+  return count;
+}
+
 /** ตำแหน่งวางที่เป็นไปได้ทั้งหมดของเรือแต่ละขนาด เก็บเป็น bitmask 25 บิต */
 const PLACEMENTS = new Map();
 for (const size of new Set(Rules.FLEET)) {
@@ -28,7 +34,8 @@ const cache = new Map();
 
 /**
  * โอกาสที่แต่ละช่องมีเรือ คิดจากการไล่ทุกรูปแบบการวางที่ตรงกับข้อมูลที่เปิดเผยแล้ว
- * board = { shots, ships } โดย ships คือเฉพาะลำที่จมแล้ว
+ * board = { shots, ships, escaped } โดย ships คือเฉพาะลำที่จมแล้ว
+ * ถ้า escaped: ยานใหญ่เหลือเป็นซาก 2 ช่องที่โดนแล้ว (ไม่รู้ว่าช่องไหน) และมียานเล็กเพิ่มอีกลำ
  */
 function hitChances(board) {
   let miss = 0;
@@ -38,20 +45,22 @@ function hitChances(board) {
     else miss |= 1 << cell;
   }
   let sunk = 0;
-  const remaining = [...Rules.FLEET];
+  const remaining = board.escaped ? [...Rules.FLEET.slice(1), 1] : [...Rules.FLEET];
+  const wreck = board.escaped ? Rules.FLEET[0] - 1 : 0;
   for (const ship of board.ships) {
     sunk |= toMask(ship);
     remaining.splice(remaining.indexOf(ship.size), 1);
   }
 
-  const key = `${miss}:${hit}:${sunk}`;
+  const key = `${miss}:${hit}:${sunk}:${wreck}`;
   if (cache.has(key)) return cache.get(key);
 
   const counts = new Array(CELLS).fill(0);
   let total = 0;
   const place = (index, occupied, from) => {
     if (index === remaining.length) {
-      if (hit & ~occupied) return; // มีช่องที่โดนแล้วแต่ไม่มีเรือ
+      // ช่องที่โดนแล้วแต่ไม่มีเรือ ต้องมีเท่าจำนวนช่องของซากยานพอดี (ปกติคือไม่มีเลย)
+      if (countBits(hit & ~occupied) !== wreck) return;
       total++;
       for (let bits = occupied & ~sunk; bits; bits &= bits - 1) counts[31 - Math.clz32(bits & -bits)]++;
       return;
@@ -95,6 +104,16 @@ function weightedSample(list, count, weight, random) {
   return picked;
 }
 
+/** ช่องที่บอทจะให้ยานเล็กหนีไป หรือ null ถ้าไม่สละยาน บอทง่ายตัดสินใจครึ่งต่อครึ่ง */
+function decideEscape(view, level, random = Math.random) {
+  const me = view.players.find((p) => p.id === view.you);
+  if (!view.settings.shipEscape || !me || !me.alive || me.submitted) return null;
+  if (me.bullets < Rules.LIMITS.escapeCost || !Rules.escapableShip(me.ships, me.shots)) return null;
+  if (level !== 'hard' && random() < 0.5) return null;
+  const targets = Rules.escapeTargets(me.ships, me.shots);
+  return targets.length ? targets[Math.floor(random() * targets.length)] : null;
+}
+
 /** คืนรายการช่องที่บอทจะยิงในรอบนี้ [{target, cell}] */
 function decideShots(view, level, random = Math.random) {
   const me = view.players.find((p) => p.id === view.you);
@@ -133,4 +152,4 @@ function decideShots(view, level, random = Math.random) {
   return pick(weightedSample(possible, count, (o) => (o.chance * o.cellsLeft) ** 2, random));
 }
 
-module.exports = { LEVELS, decideShots, hitChances };
+module.exports = { LEVELS, decideShots, decideEscape, hitChances };

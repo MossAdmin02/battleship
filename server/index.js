@@ -11,8 +11,9 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // ตัดตัวท�
 
 const DEFAULTS = {
   // จังหวะการเปิดคำสั่ง (มิลลิวินาที)
-  delays: { start: 1200, open: 1600, shot: 1600, idle: 2200 },
+  delays: { start: 1200, open: 1600, shot: 1600, wipe: 2800, idle: 2200 },
   botDelayMs: [600, 1600], // บอทแต่ละตัว "คิด" นานเท่าไรก่อนส่งคำสั่ง (ต่ำสุด, สูงสุด)
+  botRaceMs: [8000, 25000], // โหมดส่งก่อนยิงก่อน: บอทส่งช่วงเวลาไหนของรอบ ขณะยังรอคนจริง
   lobbyGraceMs: 30_000, // หลุดนานเกินนี้ในห้องรอจะถูกนำออก
   emptyRoomMs: 10 * 60_000, // ห้องที่ไม่มีใครออนไลน์จะถูกลบ
   maxRooms: 500,
@@ -55,6 +56,8 @@ function createApp(options = {}) {
       timer: null,
       timerKey: null,
       botTimer: null,
+      botKey: null,
+      botPlan: null, // เวลาส่งของบอทแต่ละตัวในโหมดส่งก่อนยิงก่อน
       emptyTimer: null,
     };
     rooms.set(room.game.code, room);
@@ -104,19 +107,44 @@ function createApp(options = {}) {
     }, Math.max(0, delay));
   }
 
-  /** ให้บอทส่งคำสั่งทีละตัว เว้นจังหวะให้ดูเป็นธรรมชาติ */
+  const between = ([min, max]) => min + Math.random() * (max - min);
+
+  /**
+   * ให้บอทส่งคำสั่งทีละตัว เว้นจังหวะให้ดูเป็นธรรมชาติ
+   * โหมดส่งก่อนยิงก่อน: ระหว่างยังมีคนจริงไม่ได้ส่ง บอทแต่ละตัวส่งตามเวลาที่สุ่มไว้ จะได้ไม่ชิงยิงก่อนทุกครั้ง
+   * เมื่อคนจริงส่งครบแล้ว บอทที่เหลือส่งต่อกันเร็วๆ ตามลำดับที่สุ่มไว้
+   */
   function scheduleBots(room) {
-    if (!room.game.pendingBots().length) {
+    const { game } = room;
+    const bots = game.pendingBots();
+    if (!bots.length) {
       clearTimeout(room.botTimer);
       room.botTimer = null;
+      room.botPlan = null;
       return;
     }
-    if (room.botTimer) return;
-    const [min, max] = config.botDelayMs;
+    const fastest = game.settings.turnOrder === 'fastest';
+    const racing = fastest && game.pendingHumans().length > 0;
+    const key = `${game.round}:${racing}`;
+    if (room.botTimer && room.botKey === key) return;
+    clearTimeout(room.botTimer);
+    room.botKey = key;
+
+    let bot = bots[0];
+    let delay = between(config.botDelayMs);
+    if (fastest) {
+      room.botPlan ??= new Map();
+      // ไม่เกิน 70% ของเวลาสั่งยิง บอทจะได้ส่งทันก่อนหมดเวลา
+      const max = Math.min(config.botRaceMs[1], game.settings.commandSeconds * 700);
+      const min = Math.min(config.botRaceMs[0], max / 2);
+      for (const { id } of bots) if (!room.botPlan.has(id)) room.botPlan.set(id, Date.now() + between([min, max]));
+      bot = bots.reduce((a, b) => (room.botPlan.get(b.id) < room.botPlan.get(a.id) ? b : a));
+      if (racing) delay = Math.max(0, room.botPlan.get(bot.id) - Date.now());
+    }
+
     room.botTimer = setTimeout(() => {
       room.botTimer = null;
-      const bot = room.game.pendingBots()[0];
-      if (!bot) return;
+      if (!room.game.pendingBots().some((b) => b.id === bot.id)) return update(room);
       try {
         room.game.botAct(bot.id);
       } catch (err) {
@@ -124,7 +152,7 @@ function createApp(options = {}) {
         room.game.submit(bot.id, []);
       }
       update(room);
-    }, min + Math.random() * (max - min));
+    }, delay);
   }
 
   function update(room) {
@@ -272,6 +300,7 @@ function createApp(options = {}) {
     inRoom('place', (game, id, { ships }) => game.placeShips(id, ships));
     inRoom('unready', (game, id) => game.unready(id));
     inRoom('draft', (game, id, { shots }) => game.setDraft(id, shots));
+    inRoom('escape', (game, id, { cell }) => game.escape(id, cell));
     inRoom('submit', (game, id, { shots }) => game.submit(id, shots));
     inRoom('rematch', (game, id) => game.rematch(id));
 
