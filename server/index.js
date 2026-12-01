@@ -11,10 +11,12 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // ตัดตัวท�
 
 const DEFAULTS = {
   // จังหวะการเปิดคำสั่ง (มิลลิวินาที)
-  delays: { start: 1200, open: 1600, shot: 1600, wipe: 2800, idle: 2200 },
+  delays: { start: 1200, open: 1600, shot: 1600, nuke: 2600, wipe: 2800, idle: 2200 },
   botDelayMs: [600, 1600], // บอทแต่ละตัว "คิด" นานเท่าไรก่อนส่งคำสั่ง (ต่ำสุด, สูงสุด)
   botRaceMs: [8000, 25000], // โหมดส่งก่อนยิงก่อน: บอทส่งช่วงเวลาไหนของรอบ ขณะยังรอคนจริง
-  lobbyGraceMs: 30_000, // หลุดนานเกินนี้ในห้องรอจะถูกนำออก
+  hostGraceMs: 30_000, // หัวห้องหลุดนานเกินนี้ จะย้ายหัวห้องให้คนอื่น (ที่นั่งยังอยู่)
+  lobbyGraceMs: 5 * 60_000, // หลุดนานเกินนี้ในห้องรอจึงถูกนำออก เผื่อสลับแอปไปส่งลิงก์ชวนเพื่อน
+  aliveMs: 2000, // รอหน้าต่างเดิมตอบนานเท่านี้ ก่อนถือว่าค้างหรือถูกปิดไปแล้ว
   emptyRoomMs: 10 * 60_000, // ห้องที่ไม่มีใครออนไลน์จะถูกลบ
   maxRooms: 500,
 };
@@ -52,6 +54,7 @@ function createApp(options = {}) {
     const room = {
       game: new Game(newCode()),
       sockets: new Map(),
+      hostTimers: new Map(),
       graceTimers: new Map(),
       timer: null,
       timerKey: null,
@@ -68,7 +71,7 @@ function createApp(options = {}) {
     clearTimeout(room.timer);
     clearTimeout(room.botTimer);
     clearTimeout(room.emptyTimer);
-    for (const timer of room.graceTimers.values()) clearTimeout(timer);
+    for (const timer of [...room.hostTimers.values(), ...room.graceTimers.values()]) clearTimeout(timer);
     rooms.delete(room.game.code);
   }
 
@@ -87,7 +90,7 @@ function createApp(options = {}) {
       // ใช้จำนวนจังหวะที่เหลือเป็น key เพื่อไม่ให้เหตุการณ์อื่นเลื่อนเวลาออกไป
       const pending = game.current ? game.current.pending.length : 0;
       key = `reveal:${game.round}:${game.turns.length}:${pending}:${game.current?.shooterId}`;
-      const type = game.lastEvent?.type;
+      const type = game.lastEvent?.nuke ? 'nuke' : game.lastEvent?.type;
       delay = type === 'reveal' ? config.delays.start : config.delays[type] ?? config.delays.shot;
       action = () => game.step();
     }
@@ -164,26 +167,35 @@ function createApp(options = {}) {
     watchEmpty(room);
   }
 
-  /** คนที่หลุดอยู่จะได้เวลารอช่วงหนึ่ง: ในห้องรอจะถูกนำออก ระหว่างเกมจะย้ายหัวห้อง */
+  /** คนที่หลุดอยู่จะได้เวลารอช่วงหนึ่ง: หัวห้องถูกย้ายก่อน ส่วนที่นั่งในห้องรอเก็บไว้นานกว่านั้น */
   function watchAbsent(room) {
-    for (const player of room.game.players) {
+    const { game } = room;
+    for (const player of game.players) {
       if (player.connected || player.left) continue;
-      const existing = room.graceTimers.get(player.id);
-      // หมดเวลารอไปแล้วระหว่างเกม: นับใหม่เฉพาะเมื่อกลับมาที่ห้องรอ
-      if (existing && !(existing === 'expired' && room.game.phase === 'lobby')) continue;
-      const timer = setTimeout(() => {
-        const { game } = room;
-        room.graceTimers.set(player.id, 'expired');
-        if (game.phase === 'lobby') {
-          room.graceTimers.delete(player.id);
-          game.removePlayer(player.id);
-          if (!game.hasHumans()) return destroyRoom(room);
-        } else {
+      const { id } = player;
+      if (!room.hostTimers.has(id)) {
+        room.hostTimers.set(id, setTimeout(() => {
           game.ensureHost();
-        }
-        update(room);
-      }, config.lobbyGraceMs);
-      room.graceTimers.set(player.id, timer);
+          update(room);
+        }, config.hostGraceMs));
+      }
+      // ระหว่างเกมไม่นำใครออก นับเวลาเฉพาะในห้องรอ
+      if (game.phase !== 'lobby' || room.graceTimers.has(id)) continue;
+      room.graceTimers.set(id, setTimeout(() => {
+        room.graceTimers.delete(id);
+        if (game.phase !== 'lobby') return;
+        game.removePlayer(id);
+        if (!game.hasHumans()) destroyRoom(room);
+        else update(room);
+      }, config.lobbyGraceMs));
+    }
+  }
+
+  /** ยกเลิกการนับเวลาหลุดของที่นั่งนี้ */
+  function stopWaiting(room, playerId) {
+    for (const timers of [room.hostTimers, room.graceTimers]) {
+      clearTimeout(timers.get(playerId));
+      timers.delete(playerId);
     }
   }
 
@@ -202,8 +214,7 @@ function createApp(options = {}) {
       previous.data = {};
       previous.emit('replaced');
     }
-    clearTimeout(room.graceTimers.get(player.id));
-    room.graceTimers.delete(player.id);
+    stopWaiting(room, player.id);
     room.sockets.set(player.id, socket);
     socket.data = { code: room.game.code, playerId: player.id };
     room.game.setConnected(player.id, true);
@@ -232,14 +243,19 @@ function createApp(options = {}) {
     update(room);
   }
 
+  /** หน้าต่างที่ถือที่นั่งอยู่ยังตอบสนองไหม (มือถือที่พับแอปหรือเน็ตหลุดจะไม่ตอบ ทั้งที่ยังไม่ถูกตัดการเชื่อมต่อ) */
+  const isAlive = (socket) => new Promise((resolve) => {
+    socket.timeout(config.aliveMs).emit('alive', (err) => resolve(!err));
+  });
+
   io.on('connection', (socket) => {
     socket.data = {};
 
     function on(event, handler) {
-      socket.on(event, (...args) => {
+      socket.on(event, async (...args) => {
         const reply = typeof args[args.length - 1] === 'function' ? args.pop() : () => {};
         try {
-          reply({ ok: true, ...handler(args[0] || {}) });
+          reply({ ok: true, ...(await handler(args[0] || {})) });
         } catch (err) {
           if (!(err instanceof GameError)) console.error(`[${event}]`, err);
           reply({ ok: false, error: err instanceof GameError ? err.message : 'เกิดข้อผิดพลาด' });
@@ -288,6 +304,39 @@ function createApp(options = {}) {
       return result;
     });
 
+    /** กลับเข้าที่นั่งเดิมด้วย token เท่านั้น ไม่สร้างผู้เล่นใหม่ (ใช้ตอนเปิดหน้าเว็บใหม่) */
+    on('resume', async ({ code, token, takeover }) => {
+      const find = () => {
+        const room = rooms.get(String(code ?? '').trim().toUpperCase());
+        if (!room) throw new GameError('ห้องเดิมปิดไปแล้ว');
+        const seat = typeof token === 'string' ? room.game.findByToken(token) : null;
+        if (!seat) throw new GameError('ที่นั่งเดิมของคุณไม่อยู่ในห้องนี้แล้ว');
+        return { room, seat };
+      };
+      const before = find();
+      const holder = before.room.sockets.get(before.seat.id);
+      // หน้าต่างเดิมที่ยังใช้งานอยู่ ต้องกดยืนยันก่อนจึงย้ายที่นั่งมาได้
+      if (holder && holder !== socket && takeover !== true && await isAlive(holder)) {
+        return { ok: false, busy: true, error: 'ที่นั่งเดิมเปิดอยู่ในหน้าต่างอื่น' };
+      }
+      // ระหว่างรอคำตอบ ห้องหรือการเชื่อมต่อนี้อาจเปลี่ยนไปแล้ว
+      const { room, seat } = find();
+      if (!socket.connected) return {};
+      const { code: current, playerId } = socket.data;
+      if (current && (current !== room.game.code || playerId !== seat.id)) throw new GameError('คุณอยู่ในห้องอื่นแล้ว');
+      const result = attach(socket, room, seat);
+      update(room);
+      return result;
+    });
+
+    /** หน้าเว็บที่กลับมาจากพื้นหลังขอสถานะล่าสุด และใช้ตรวจว่าการเชื่อมต่อยังใช้ได้จริง */
+    on('sync', () => {
+      const room = rooms.get(socket.data.code);
+      const inRoom = Boolean(room) && room.sockets.get(socket.data.playerId) === socket;
+      if (inRoom) socket.emit('state', room.game.view(socket.data.playerId));
+      return { inRoom };
+    });
+
     on('leave', () => {
       leave(socket);
       return {};
@@ -301,6 +350,7 @@ function createApp(options = {}) {
     inRoom('unready', (game, id) => game.unready(id));
     inRoom('draft', (game, id, { shots }) => game.setDraft(id, shots));
     inRoom('escape', (game, id, { cell }) => game.escape(id, cell));
+    inRoom('item', (game, id, { type, target, cell }) => game.useItem(id, type, { target, cell }));
     inRoom('submit', (game, id, { shots }) => game.submit(id, shots));
     inRoom('rematch', (game, id) => game.rematch(id));
 

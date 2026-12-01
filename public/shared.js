@@ -21,7 +21,17 @@
   // autoBullet: ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้กระสุนเพิ่ม 1 นัดทุกรอบ
   // turnOrder: 'rotate' ผลัดกันเริ่มทีละคนทุกรอบ, 'fastest' ใครส่งคำสั่งก่อนได้ยิงก่อน
   // shipEscape: ยานใหญ่โดน 2 ช่อง จ่ายกระสุนให้ช่องที่เหลือแตกตัวหนีไปที่ใหม่ได้
-  const DEFAULT_SETTINGS = { startBullets: 8, commandSeconds: 60, autoBullet: false, turnOrder: 'rotate', shipEscape: false };
+  const DEFAULT_SETTINGS = {
+    startBullets: 8, commandSeconds: 60, autoBullet: false, turnOrder: 'rotate', shipEscape: false,
+    itemShield: false, itemNuke: false, itemRadar: false,
+  };
+  // ไอเทม: จ่ายกระสุนตอนวางคำสั่งแล้วใช้ในรอบนั้นเลย คนละไม่เกิน 1 ชิ้นต่อรอบ แต่ละชิ้นเปิดแยกกันในห้อง
+  const ITEMS = {
+    shield: { setting: 'itemShield', cost: 7 }, // กันกระสุนทุกนัดที่ยิงใส่กระดานตัวเองในรอบนั้น
+    nuke: { setting: 'itemNuke', cost: 5 }, // กระสุนทำลายล้าง โดนยานนัดเดียวจมทั้งลำ
+    radar: { setting: 'itemRadar', cost: 3 }, // บอกว่าพื้นที่ 2×2 มียานไหม
+  };
+  const RADAR_SIZE = 2;
 
   /** ช่องที่เรือครอบครอง (index 0..24) หรือ null ถ้าข้อมูลผิดหรือล้นกระดาน */
   function cellsOf(ship) {
@@ -93,12 +103,24 @@
     return Array.from({ length: SIZE * SIZE }, (_, cell) => cell).filter((cell) => !shots[cell] && !used.has(cell));
   }
 
+  /** มุมซ้ายบนของพื้นที่สแกนเมื่อกดช่อง cell (ชิดขอบจะเลื่อนเข้ามาให้อยู่ในกระดาน) */
+  function radarAnchor(cell) {
+    const last = SIZE - RADAR_SIZE;
+    return Math.min(Math.floor(cell / SIZE), last) * SIZE + Math.min(cell % SIZE, last);
+  }
+
+  /** ช่องทั้งหมดในพื้นที่สแกนที่เริ่มจากมุม anchor */
+  function radarCells(anchor) {
+    return [anchor, anchor + 1, anchor + SIZE, anchor + SIZE + 1];
+  }
+
   function cellName(cell) {
     return ROWS[Math.floor(cell / SIZE)] + ((cell % SIZE) + 1);
   }
 
   return {
-    SIZE, FLEET, ROWS, LIMITS, DEFAULT_SETTINGS,
-    cellsOf, liveCells, canPlace, isValidFleet, randomFleet, escapableShip, escapeTargets, cellName,
+    SIZE, FLEET, ROWS, LIMITS, DEFAULT_SETTINGS, ITEMS,
+    cellsOf, liveCells, canPlace, isValidFleet, randomFleet, escapableShip, escapeTargets,
+    radarAnchor, radarCells, cellName,
   };
 });

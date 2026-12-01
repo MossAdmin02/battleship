@@ -74,6 +74,29 @@ test('สร้างห้อง เข้าห้อง และเล่น
   await b.until((s) => s.phase === 'lobby');
 });
 
+test('ซื้อไอเทมผ่าน socket: ผลเรดาร์ส่งให้คนซื้อคนเดียว และข้อมูลผิดถูกปฏิเสธ', async (t) => {
+  const { client } = await start(t);
+  const a = await client();
+  const b = await client();
+  const { code } = await a.send('create', { name: 'A' });
+  await b.send('join', { code, name: 'B' });
+  assert.ok((await a.send('settings', { itemRadar: true, itemNuke: true, startBullets: 10 })).ok);
+  await a.send('start');
+  for (const c of [a, b]) await c.send('place', { ships: Rules.randomFleet() });
+  const enemy = (await a.until((s) => s.phase === 'command')).players[1].id;
+
+  for (const payload of [{}, { type: 'shield' }, { type: 'toString' }, { type: 'radar' }, { type: 'radar', target: enemy, cell: 'x' }]) {
+    assert.equal((await a.send('item', payload)).ok, false, JSON.stringify(payload));
+  }
+  assert.equal((await a.send('item', null)).ok, false);
+  assert.ok((await a.send('item', { type: 'radar', target: enemy, cell: 12 })).ok);
+  const mine = await a.until((s) => s.myScans.length === 1);
+  assert.equal(typeof mine.myScans[0].found, 'boolean');
+  assert.equal(mine.players[0].bullets, 7);
+  const theirs = await b.until((s) => s.phase === 'command');
+  assert.deepEqual([theirs.myScans, theirs.players[0].bullets, theirs.players[0].item], [[], 10, null]);
+});
+
 test('หลุดแล้วกลับเข้าที่นั่งเดิมได้ และข้อมูลแปลกๆ ไม่ทำให้เซิร์ฟเวอร์ล่ม', async (t) => {
   const { client } = await start(t);
   const a = await client();
@@ -100,6 +123,98 @@ test('หลุดแล้วกลับเข้าที่นั่งเ�
   }
   intruder.socket.emit('start');
   assert.ok((await again.send('place', { ships: Rules.randomFleet() })).ok);
+});
+
+test('เปิดหน้าใหม่กลับเข้าที่นั่งเดิม: ไม่แย่งหน้าต่างที่ยังตอบ รับต่อจากหน้าต่างที่ค้าง', async (t) => {
+  const { client } = await start(t, { aliveMs: 150 });
+  const a = await client();
+  const b = await client();
+  const room = await a.send('create', { name: 'A' });
+  const seat = await b.send('join', { code: room.code, name: 'B' });
+  await a.send('start');
+  b.socket.on('alive', (reply) => reply()); // หน้าต่างที่ยังใช้งานอยู่
+
+  const second = await client();
+  const ask = { code: room.code.toLowerCase(), token: seat.token };
+  const busy = await second.send('resume', ask);
+  assert.deepEqual([busy.ok, busy.busy], [false, true]);
+  assert.equal((await b.send('sync')).inRoom, true);
+
+  // หน้าต่างเดิมค้าง (ยังเชื่อมต่ออยู่แต่ไม่ตอบ)
+  b.socket.off('alive');
+  let replaced = false;
+  b.socket.on('replaced', () => { replaced = true; });
+  const back = await second.send('resume', ask);
+  assert.deepEqual([back.ok, back.playerId], [true, seat.playerId]);
+  await second.until((s) => s.you === seat.playerId && s.phase === 'placing');
+  assert.equal((await b.send('sync')).inRoom, false);
+  assert.ok(replaced);
+  assert.equal(a.state.players.length, 2, 'ไม่มีผู้เล่นเพิ่ม');
+
+  // ย้ายมาเองได้แม้หน้าต่างเดิมยังตอบ
+  second.socket.on('alive', (reply) => reply());
+  const third = await client();
+  assert.equal((await third.send('resume', ask)).busy, true);
+  assert.equal((await third.send('resume', { ...ask, takeover: true })).playerId, seat.playerId);
+});
+
+test('กลับเข้าที่นั่งเดิมไม่สร้างผู้เล่นใหม่ และขอสถานะล่าสุดได้', async (t) => {
+  const { client } = await start(t, { aliveMs: 100 });
+  const a = await client();
+  const room = await a.send('create', { name: 'A' });
+  const stranger = await client();
+  for (const payload of [null, {}, { code: 'ZZZZ', token: 'x' }, { code: room.code }, { code: room.code, token: 'x' }, { code: room.code, token: {} }]) {
+    const res = await stranger.send('resume', payload);
+    assert.equal(res.ok, false, JSON.stringify(payload));
+  }
+  assert.equal((await stranger.send('sync')).inRoom, false);
+  assert.equal(a.state.players.length, 1);
+
+  // ห้องอื่นที่นั่งอยู่แล้ว ไม่ถูกทิ้งเพราะคำขอกลับห้องเก่า
+  await stranger.send('create', { name: 'S' });
+  const res = await stranger.send('resume', { code: room.code, token: room.token });
+  assert.equal(res.ok, false);
+
+  a.state = null;
+  assert.equal((await a.send('sync')).inRoom, true);
+  assert.equal(a.state.code, room.code);
+});
+
+test('หัวห้องหลุดนาน ย้ายหัวห้องแต่ยังเก็บที่นั่ง และหัวห้องคนใหม่นำคนที่หลุดออกได้', async (t) => {
+  const { client } = await start(t, { hostGraceMs: 60 });
+  const a = await client();
+  const b = await client();
+  const room = await a.send('create', { name: 'A' });
+  const seat = await b.send('join', { code: room.code, name: 'B' });
+  assert.equal((await b.send('removeBot', { botId: room.playerId })).ok, false);
+  a.socket.disconnect();
+  const moved = await b.until((s) => s.hostId === seat.playerId);
+  assert.equal(moved.players.length, 2, 'ที่นั่งยังอยู่');
+
+  const again = await client();
+  assert.equal((await again.send('resume', { code: room.code, token: room.token })).playerId, room.playerId);
+  assert.equal((await b.send('removeBot', { botId: room.playerId })).ok, false, 'ออนไลน์อยู่ นำออกไม่ได้');
+  again.socket.disconnect();
+  await b.until((s) => s.players[0].connected === false);
+  assert.ok((await b.send('removeBot', { botId: room.playerId })).ok);
+  await b.until((s) => s.players.length === 1);
+});
+
+test('คนที่หลุดตอนเล่นอีกรอบยังมีที่นั่งในห้องรอ', async (t) => {
+  const { app, client } = await start(t);
+  const a = await client();
+  const b = await client();
+  const room = await a.send('create', { name: 'A' });
+  const seat = await b.send('join', { code: room.code, name: 'B' });
+  await a.send('start');
+  b.socket.disconnect();
+  await a.until((s) => s.players[1]?.connected === false);
+  const { game } = app.rooms.get(room.code);
+  game.finish([room.playerId], 'last');
+  await a.send('rematch');
+  await a.until((s) => s.phase === 'lobby' && s.players.length === 2);
+  const again = await client();
+  assert.equal((await again.send('resume', { code: room.code, token: seat.token })).playerId, seat.playerId);
 });
 
 test('หลุดจากห้องรอนานเกินกำหนดถูกนำออก แม้ผ่านการเล่นอีกรอบมาแล้ว', async (t) => {

@@ -177,6 +177,8 @@ button.back { align-self: flex-start; min-height: 36px; margin: -6px 0 -4px -10p
 .mode p { color: var(--muted); font-size: 0.92rem; }
 .switch input { width: 24px; height: 24px; min-height: 0; accent-color: var(--orange); }
 
+.panel.resume { border-color: var(--yellow); }
+
 /* ---------- ห้องรอ ---------- */
 
 .code { font-size: 3.2rem; font-weight: 700; letter-spacing: 10px; text-align: center; line-height: 1.1; user-select: all; color: var(--cyan); text-shadow: 0 0 16px rgba(79, 210, 255, 0.6); }
@@ -387,21 +389,64 @@ button.chip { min-height: 34px; box-shadow: none; }
 .phase-command .stage { gap: 8px; padding: 8px; scroll-margin: 6px 0; }
 .phase-command .stage .timer { margin-left: auto; font-size: 1rem; }
 .phase-command .stage .info { display: none; }
-.phase-command .stage .board { width: min(100%, 360px, max(220px, 100vh - 230px)); }
+/* --shop และ --escape คือความสูงของปุ่มที่เพิ่มเข้ามาในแถบคำสั่ง */
+.phase-command .stage .board { width: min(100%, 360px, max(200px, 100vh - 230px - var(--shop, 0px) - var(--escape, 0px))); }
 @supports (height: 100svh) {
-  .phase-command .stage .board { width: min(100%, 360px, max(220px, 100svh - 230px)); }
+  .phase-command .stage .board { width: min(100%, 360px, max(200px, 100svh - 230px - var(--shop, 0px) - var(--escape, 0px))); }
 }
 .phase-command .stage + .actions { margin-top: -8px; }
+.shop-ready { --shop: 54px; }
+.shop-used { --shop: 28px; }
+.escape-ready { --escape: 55px; }
 
 /* สละยาน */
 button.escape { align-self: stretch; border-color: #63f0b0; background: linear-gradient(180deg, #14694c, #0a3529); font-weight: 700; }
-.phase-command.escape-ready .stage .board { width: min(100%, 360px, max(220px, 100vh - 285px)); }
-@supports (height: 100svh) {
-  .phase-command.escape-ready .stage .board { width: min(100%, 360px, max(220px, 100svh - 285px)); }
-}
 .escaping .cell.clickable { cursor: pointer; background: rgba(60, 240, 150, 0.3); box-shadow: inset 0 0 0 2px rgba(150, 255, 200, 0.8); }
 .ship.wreck { opacity: 0.45; filter: grayscale(1); }
 .ship.preview { animation: pulse 0.7s ease-in-out infinite alternate; filter: drop-shadow(0 0 6px #63f0b0); }
+
+/* ---------- ไอเทม ---------- */
+
+.items-head { margin-top: 4px; color: var(--cyan); }
+.items-head small { display: block; font-size: 0.78rem; font-weight: 500; color: var(--muted); }
+
+/* ปุ่มซื้อ: แถวเดียวแบ่งเท่ากัน */
+.shop { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-self: stretch; }
+button.item { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; min-height: 46px; padding: 2px; line-height: 1.25; border-color: #c79bff; background: linear-gradient(180deg, #45266e, #221239); }
+button.item b { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 0.82rem; }
+button.item small { font-size: 0.72rem; color: var(--yellow); }
+.used { font-size: 0.85rem; color: #d9c2ff; text-align: center; }
+.item-bar { border-color: #c79bff; text-align: center; }
+
+.mark.nuke { --c: #b05cff; }
+.mark.aim.nuke b, .mark.pending.nuke b { font-size: 1.2rem; color: #fff; }
+.mark.blocked { --c: var(--cyan); }
+.mini i.nuke { background: #b05cff; }
+.chip.aim.nuke { color: #e3ccff; border-color: #b05cff; background: #2a1245; }
+
+.using .cell.clickable { cursor: pointer; }
+
+/* ผลเรดาร์ 2×2 */
+.scan { position: absolute; width: 40%; height: 40%; border: 2px dashed; border-radius: 8px; pointer-events: none; }
+.scan span { position: absolute; top: 1px; left: 50%; transform: translateX(-50%); padding: 0 5px; font-size: 0.68rem; font-weight: 700; line-height: 1.5; white-space: nowrap; border-radius: 99px; }
+.scan.found { border-color: #ffe566; background: rgba(255, 200, 40, 0.34); }
+.scan.found span { color: var(--ink); background: #ffe566; }
+.scan.empty { border-color: #cfe6f5; background: rgba(5, 18, 32, 0.5); }
+.scan.empty span { color: var(--text); background: #061423; }
+.scan.preview { border: 3px solid #fff; background: rgba(176, 92, 255, 0.35); animation: pulse 0.7s ease-in-out infinite alternate; }
+.scan.preview span { background: #45266e; }
+.scan.old { opacity: 0.55; }
+.crowded .boards .scan span { font-size: 0; }
+
+/* โล่ */
+.dome { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; border: 3px solid #8fe9ff; border-radius: 14px; background: radial-gradient(circle, rgba(143, 233, 255, 0.08) 35%, rgba(79, 210, 255, 0.4) 100%); box-shadow: 0 0 18px rgba(143, 233, 255, 0.8) inset; pointer-events: none; }
+.dome span { font-size: 2.6rem; opacity: 0.6; }
+.board.struck-blocked .dome { animation: block 0.6s ease-out; }
+
+/* กระสุนทำลายล้าง */
+.board.struck-nuke .frame { box-shadow: 0 0 0 4px #b05cff, 0 0 34px rgba(176, 92, 255, 0.95); animation: quake 1.2s linear; }
+.banner { position: absolute; inset: 0; z-index: 2; display: grid; place-items: end center; padding-bottom: 6%; pointer-events: none; }
+.banner b { padding: 3px 16px; font-size: 1.4rem; white-space: nowrap; color: #fff; background: rgba(78, 24, 128, 0.94); border: 2px solid var(--yellow); border-radius: 8px; animation: pop 0.4s ease-out 0.3s both; }
 
 /* ผลจบเกม: ป้ายบนกระดาน (กระดานคนแพ้หรี่ลง แต่ป้ายยังชัด) */
 .badge.win { color: var(--yellow); border-color: var(--yellow); font-weight: 700; }
@@ -442,6 +487,7 @@ button.escape { align-self: stretch; border-color: #63f0b0; background: linear-g
 .log li { padding: 3px 0; border-bottom: 1px dashed rgba(79, 200, 255, 0.18); overflow-wrap: anywhere; }
 .log li.escape { font-weight: 700; color: #7ff5bd; }
 .log li.wipe { font-weight: 700; color: #ffb27a; }
+.log li.item { font-weight: 700; color: #d9c2ff; }
 .log li.round { font-weight: 700; text-align: center; color: var(--cyan); }
 .footer { display: flex; justify-content: center; align-items: center; gap: 12px; color: var(--muted); }
 
@@ -458,7 +504,7 @@ button.escape { align-self: stretch; border-color: #63f0b0; background: linear-g
   border: 1px solid var(--cyan);
   text-align: center;
 }
-.toast { bottom: calc(90px + env(safe-area-inset-bottom)); }
+.toast { bottom: calc(90px + env(safe-area-inset-bottom)); pointer-events: none; } /* ไม่บังการกดปุ่มข้างใต้ */
 .offline { top: 8px; background: #7a1620; border-color: #ff8f8f; }
 
 @keyframes pop { from { transform: scale(0.7); opacity: 0; } to { transform: scale(1); opacity: 1; } }
@@ -468,6 +514,7 @@ button.escape { align-self: stretch; border-color: #63f0b0; background: linear-g
 @keyframes flash { 0% { background: rgba(255, 240, 190, 0.95); } 100% { background: rgba(80, 8, 12, 0.45); } }
 @keyframes quake { 0%, 100% { transform: none; } 10%, 30%, 50% { transform: translate(-7px, 3px) rotate(-0.8deg); } 20%, 40%, 60% { transform: translate(7px, -3px) rotate(0.8deg); } 80% { transform: translate(-3px, 1px); } }
 @keyframes shake { 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
+@keyframes block { 0% { transform: scale(1.12); background: rgba(220, 250, 255, 0.85); } 100% { transform: scale(1); } }
 
 body.no-fx * { animation: none !important; }
 @media (prefers-reduced-motion: reduce) {

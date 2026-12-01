@@ -12,6 +12,8 @@
   let targetView = null; // ผู้เล่นที่กำลังเปิดกระดานดูตอนสั่งยิง
   let escapeMode = false; // กำลังเลือกช่องให้ยานเล็กหนี
   let escapeCell = null;
+  let itemMode = null; // ไอเทมที่กำลังเลือกใช้: 'shield' | 'nuke' | 'radar'
+  let itemCell = null;
   const folds = { own: false, all: false, over: true, log: false }; // ส่วนที่หุบ/กางได้: กางอยู่หรือไม่
   let scrollAfterRender = null; // selector ที่ต้องเลื่อนจอไปหาหลังวาดหน้าใหม่
   let fleet = []; // เรือที่กำลังจัดวาง
@@ -19,6 +21,8 @@
   let direction = 'h';
   let homeError = '';
   let homeTab = null; // แผงที่เปิดอยู่บนหน้าแรก: 'start' | 'mode' | 'settings'
+  let returnCode = null; // ห้องเดิมที่ยังกลับเข้าได้ แต่ที่นั่งเปิดอยู่ในหน้าต่างอื่น
+  let lastStateAt = 0; // ได้สถานะจากเซิร์ฟเวอร์ครั้งล่าสุดเมื่อไร
 
   // ---------- เก็บข้อมูลในเครื่อง ----------
 
@@ -42,8 +46,7 @@
     if (bullets >= minStartBullets && bullets <= maxStartBullets) out.startBullets = bullets;
     const seconds = Number(read('localStorage', 'commandSeconds'));
     if (commandSeconds.includes(seconds)) out.commandSeconds = seconds;
-    if (read('localStorage', 'autoBullet') === 'on') out.autoBullet = true;
-    if (read('localStorage', 'shipEscape') === 'on') out.shipEscape = true;
+    for (const key of Object.keys(SWITCHES)) if (read('localStorage', key) === 'on') out[key] = true;
     const order = read('localStorage', 'turnOrder');
     if (Rules.LIMITS.turnOrders.includes(order)) out.turnOrder = order;
     return out;
@@ -92,7 +95,7 @@
   /** ส่งคำสั่งแล้วรอคำตอบ ถ้าเงียบ (เช่น เซิร์ฟเวอร์เป็นรุ่นเก่ากว่าหน้าเว็บ) ต้องบอกผู้ใช้ */
   function emit(event, payload, done) {
     socket.timeout(5000).emit(event, payload || {}, (timedOut, res) => {
-      done(timedOut ? { ok: false, error: 'เซิร์ฟเวอร์ไม่ตอบ ลองปิดแล้วเปิดเซิร์ฟเวอร์ใหม่ และรีเฟรชหน้านี้' } : res);
+      done(timedOut ? { ok: false, timedOut: true, error: 'เซิร์ฟเวอร์ไม่ตอบ ลองปิดแล้วเปิดเซิร์ฟเวอร์ใหม่ และรีเฟรชหน้านี้' } : res);
     });
   }
 
@@ -125,20 +128,105 @@
     }
   }
 
+  // sessionStorage จำที่นั่งของแท็บนี้ ส่วน localStorage ใช้ตอนปิดแล้วเปิดใหม่ (lastRoom = ห้องล่าสุด)
+  const lastRoom = () => read('localStorage', 'lastRoom');
+
+  function forgetRoom(code) {
+    write('sessionStorage', `seat:${code}`, null);
+    if (lastRoom() === code) write('localStorage', 'lastRoom', null);
+  }
+
   function entered(res) {
     homeError = '';
+    returnCode = null;
     write('sessionStorage', `seat:${res.code}`, res.token);
     write('localStorage', `seat:${res.code}`, res.token);
+    write('localStorage', 'lastRoom', res.code);
     setUrlCode(res.code);
   }
 
-  function join(code, name, onFail) {
+  function join(code, name, onFail, onOk) {
     const own = read('sessionStorage', `seat:${code}`);
     emit('join', { code, name, token: own || read('localStorage', `seat:${code}`), sameTab: Boolean(own) }, (res) => {
-      if (res.ok) entered(res);
-      else onFail(res.error);
+      if (!res.ok) return onFail(res.error, res.timedOut);
+      entered(res);
+      onOk?.();
     });
   }
+
+  // ---------- กลับเข้าที่นั่งเดิม ----------
+
+  const retryLater = () => setTimeout(() => { if (socket.connected) restore(); }, 3000);
+
+  /** พากลับเข้าห้องเดิม: หลังเน็ตหลุด รีเฟรช หรือปิดแล้วเปิดหน้าเว็บใหม่ */
+  function restore() {
+    const code = state?.code || urlCode() || lastRoom();
+    if (!code) return;
+    if (!state && !read('sessionStorage', `seat:${code}`)) return resume(code, false);
+    join(code, read('localStorage', 'name') || '', (error, timedOut) => {
+      if (timedOut) return retryLater(); // เน็ตช้า ที่นั่งยังอยู่ ลองใหม่
+      forgetRoom(code);
+      goHome(error);
+    }, () => {
+      // ช่องที่เลือกไว้ตอนหลุดยังไม่ถึงเซิร์ฟเวอร์ ส่งไปใหม่ ถ้าหมดเวลาจะได้ใช้ชุดนี้
+      if (state?.phase === 'command' && selectedRound === state.round && me().alive && !me().submitted) {
+        send('draft', { shots: selected });
+      }
+    });
+  }
+
+  /** กลับเข้าที่นั่งเดิมจากแท็บใหม่ takeover = ย้ายมาแม้หน้าต่างเดิมยังเปิดอยู่ */
+  function resume(code, takeover) {
+    const token = read('localStorage', `seat:${code}`);
+    if (!token) return;
+    emit('resume', { code, token, takeover }, (res) => {
+      if (res.ok) return res.code && entered(res);
+      if (state) return; // ระหว่างรอ ผู้ใช้เข้าห้องไปแล้ว
+      if (res.timedOut) return retryLater();
+      if (res.busy) {
+        returnCode = code;
+        return render();
+      }
+      write('localStorage', `seat:${code}`, null);
+      forgetRoom(code);
+      returnCode = null;
+      if (urlCode() === code) return goHome(res.error);
+      toast(res.error);
+      render();
+    });
+  }
+
+  let checking = false;
+  let reconnectedAt = 0;
+  function reconnect() {
+    if (Date.now() - reconnectedAt < 8000) return; // กำลังลองอยู่ ไม่เริ่มใหม่ซ้อน
+    reconnectedAt = Date.now();
+    socket.disconnect().connect();
+  }
+
+  /** กลับมาที่หน้านี้ เน็ตกลับมา หรือจอค้าง: ตรวจว่ายังต่ออยู่จริง แล้วขอสถานะล่าสุด */
+  function wake() {
+    if (document.visibilityState === 'hidden') return;
+    if (!socket.connected) return reconnect();
+    if (checking) return;
+    checking = true;
+    socket.timeout(4000).emit('sync', {}, (timedOut, res) => {
+      checking = false;
+      if (timedOut) reconnect();
+      else if (state && !res.inRoom) restore();
+    });
+  }
+
+  document.addEventListener('visibilitychange', wake);
+  window.addEventListener('pageshow', (event) => { if (event.persisted) wake(); });
+  window.addEventListener('online', wake);
+  // เวลาหมดแล้วหน้าจอไม่เดินต่อ หรือการเปิดคำสั่งเงียบผิดปกติ แปลว่าค้าง
+  setInterval(() => {
+    if (!state || !socket.connected) return;
+    const overdue = deadline !== null && Date.now() > deadline + 4000;
+    const stalled = state.phase === 'reveal' && Date.now() - lastStateAt > 8000;
+    if (overdue || stalled) wake();
+  }, 4000);
 
   function goHome(message = '') {
     state = null;
@@ -153,8 +241,8 @@
     if (playing && !window.confirm('ออกตอนนี้ถือว่าตกรอบ ยืนยันออกจากห้อง?')) return;
     const { code } = state;
     send('leave', {}, () => {
-      write('sessionStorage', `seat:${code}`, null);
       write('localStorage', `seat:${code}`, null);
+      forgetRoom(code);
       setUrlCode('');
       goHome();
     });
@@ -162,24 +250,25 @@
 
   socket.on('connect', () => {
     document.getElementById('offline').hidden = true;
-    const code = state?.code || urlCode();
-    // กลับเข้าห้องอัตโนมัติเมื่อมีที่นั่งเดิมอยู่
-    if (code && (read('sessionStorage', `seat:${code}`) || state)) {
-      join(code, read('localStorage', 'name') || '', (error) => {
-        write('sessionStorage', `seat:${code}`, null);
-        goHome(error);
-      });
-    }
+    restore();
   });
 
   socket.on('disconnect', () => { document.getElementById('offline').hidden = false; });
 
+  // เซิร์ฟเวอร์ถามว่าหน้านี้ยังใช้งานอยู่ไหม ก่อนจะให้หน้าต่างใหม่รับที่นั่งไป
+  socket.on('alive', (reply) => reply());
+
   socket.on('replaced', () => {
+    const code = state?.code;
+    if (code) write('sessionStorage', `seat:${code}`, null); // ไม่แย่งกลับเองตอนต่อใหม่
     setUrlCode('');
     goHome('ที่นั่งนี้ถูกเปิดใช้ในหน้าต่างอื่น');
+    returnCode = code || null;
+    render();
   });
 
   socket.on('state', (next) => {
+    lastStateAt = Date.now();
     const first = !state || state.code !== next.code;
     const previousPhase = first ? null : state.phase;
     state = next;
@@ -187,9 +276,13 @@
 
     const seq = next.lastEvent?.seq || 0;
     freshEvent = !first && seq > seenSeq ? next.lastEvent : null;
-    // แจ้งเมื่อมีคนอื่นสละยาน
-    const escapes = first ? [] : next.log.filter((e) => e.type === 'escape' && e.seq > seenSeq && e.playerId !== next.you);
-    if (escapes.length) toast(`🛸 ${escapes.map((e) => e.names[e.playerId]).join(', ')} สละยาน!`);
+    // แจ้งเมื่อมีคนอื่นสละยานหรือใช้ไอเทม
+    const news = first ? [] : next.log.filter((e) => ['escape', 'item'].includes(e.type) && e.seq > seenSeq && e.playerId !== next.you);
+    if (news.length) {
+      toast(news.map((e) => (e.type === 'escape'
+        ? `🛸 ${e.names[e.playerId]} สละยาน!`
+        : `${ITEM_INFO[e.item].icon} ${e.names[e.playerId]} ใช้${ITEM_INFO[e.item].title}`)).join(' · '));
+    }
     seenSeq = seq;
 
     if (next.phase === 'placing' && previousPhase !== 'placing') {
@@ -211,10 +304,12 @@
         selected = next.myShots.slice();
         selectedRound = next.round;
       }
-      // ตัดเป้าที่ใช้ไม่ได้แล้ว (เช่น เจ้าของกระดานออกจากห้อง) และส่วนที่เกินกระสุนหลังสละยาน
-      selected = selected.filter((s) => player(s.target)?.alive).slice(0, mine.bullets);
+      // ตัดเป้าที่ใช้ไม่ได้แล้ว (เจ้าของกระดานออกจากห้อง หรือซ้ำกับกระสุนทำลายล้าง) และส่วนที่เกินกระสุนหลังจ่าย
+      selected = selected.filter((s) => player(s.target)?.alive && !isNukeAim(s.target, s.cell)).slice(0, mine.bullets);
       if (newRound || !escapeOption()?.affordable) escapeMode = false;
       if (!escapeMode || !escapeOption().targets.includes(escapeCell)) escapeCell = null;
+      if (newRound || !itemUsable(itemMode)) itemMode = null;
+      if (!itemMode) itemCell = null;
       if (!player(targetView)) targetView = null;
     }
     if (next.phase === 'over' && previousPhase !== 'over') folds.over = true;
@@ -230,6 +325,20 @@
   const displayName = (p) => (p.isBot ? `🤖 ${p.name}` : p.name);
   const BOT_LEVELS = { easy: 'ง่าย', hard: 'เก่ง' };
   const TURN_ORDERS = { rotate: 'หมุนเวียน', fastest: 'ส่งก่อนยิงก่อน' };
+  const ITEM_INFO = {
+    shield: { icon: '🛡️', name: 'โล่', title: 'โล่ป้องกันทั้งกระดาน', help: 'กันกระสุนทุกนัดที่ยิงใส่กระดานตัวเองในรอบนั้น' },
+    nuke: { icon: '☄️', name: 'ทำลายล้าง', title: 'กระสุนทำลายล้าง', help: 'ยิงโดนยานนัดเดียว ยานลำนั้นจมทั้งลำ' },
+    radar: { icon: '📡', name: 'เรดาร์', title: 'เรดาร์ 2×2', help: 'บอกแค่ว่าพื้นที่ 2×2 มียานไหม เห็นคนเดียว' },
+  };
+  /** ตัวเลือกเปิด/ปิดของห้อง [ชื่อ, คำอธิบาย] */
+  const SWITCHES = {
+    autoBullet: ['เพิ่มกระสุน 1 นัดทุกรอบ', 'ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้เพิ่มอัตโนมัติ'],
+    shipEscape: ['ลูกเล่นสละยาน', `ยานใหญ่โดน 2 ช่อง จ่าย ${Rules.LIMITS.escapeCost} นัดให้ช่องที่เหลือหนีไปที่ใหม่`],
+    ...Object.fromEntries(Object.entries(Rules.ITEMS).map(([type, { setting, cost }]) => [
+      setting,
+      [`${ITEM_INFO[type].icon} ${ITEM_INFO[type].title}`, `จ่าย ${cost} นัด ${ITEM_INFO[type].help}`],
+    ])),
+  };
 
   // ---------- กระดาน ----------
 
@@ -273,7 +382,7 @@
   }
 
   /** ตาราง 5×5 พร้อมยานและเครื่องหมาย: overlay(cell) คืน {mark, label, title} หรือ null */
-  function boardGrid({ ships = [], overlay = () => null, onCell, canClick, owner, focusKey = 'place', blast = false }) {
+  function boardGrid({ ships = [], overlay = () => null, onCell, canClick, owner, focusKey = 'place', blast = false, areas = [], shield = false, banner = null }) {
     const cells = [];
     for (let cell = 0; cell < Rules.SIZE * Rules.SIZE; cell++) {
       const info = overlay(cell);
@@ -292,8 +401,33 @@
       h('div', { class: 'corner' }),
       h('div', { class: 'cols' }, [1, 2, 3, 4, 5].map((n) => h('span', null, String(n)))),
       h('div', { class: 'rows' }, [...Rules.ROWS].map((r) => h('span', null, r))),
-      h('div', { class: 'sea' }, ships.map(shipShape), h('div', { class: 'cells' }, cells), blast && explosion()),
+      h('div', { class: 'sea' },
+        ships.map(shipShape),
+        areas.map(scanArea),
+        h('div', { class: 'cells' }, cells),
+        shield && h('div', { class: 'dome', 'aria-hidden': 'true' }, h('span', null, '🛡️')),
+        blast && explosion(),
+        banner && h('div', { class: 'banner' }, h('b', null, banner)),
+      ),
     );
+  }
+
+  /** กรอบผลเรดาร์บนกระดาน: {cell: มุมซ้ายบน, kind, label} */
+  function scanArea({ cell, kind, label }) {
+    const el = h('div', { class: `scan ${kind}` }, h('span', null, label));
+    el.style.left = `${(cell % Rules.SIZE) * 20}%`;
+    el.style.top = `${Math.floor(cell / Rules.SIZE) * 20}%`;
+    return el;
+  }
+
+  /** ผลเรดาร์ของฉันบนกระดานนี้ ของรอบก่อนจะจางลง */
+  function scansOn(id) {
+    if (state.phase === 'over') return [];
+    return state.myScans.filter((s) => s.target === id).map((s) => ({
+      cell: s.cell,
+      kind: `${s.found ? 'found' : 'empty'}${s.round === state.round ? '' : ' old'}`,
+      label: s.found ? '📡 มียาน' : '📡 ว่าง',
+    }));
   }
 
   /** เอฟเฟกต์ระเบิดทั้งกระดาน: ลูกไฟช่องละลูก จุดไม่พร้อมกัน */
@@ -315,6 +449,7 @@
     if (p.left) return 'ออกแล้ว';
     if (!p.alive) return 'ตกรอบ';
     if (!p.connected) return 'หลุด';
+    if (state.phase === 'reveal' && p.item?.type === 'shield') return '🛡️ โล่';
     if (state.phase === 'command') return p.submitted ? '✓ ส่งแล้ว' : 'กำลังเขียน…';
     return null;
   }
@@ -327,14 +462,20 @@
     const wiped = event?.type === 'wipe';
 
     const overlay = (cell) => {
-      const pendingShot = state.current?.pending.some((s) => s.target === p.id && s.cell === cell);
-      if (pendingShot) return { mark: 'pending', title: 'กำลังจะถูกยิง' };
+      const pendingShot = state.current?.pending.find((s) => s.target === p.id && s.cell === cell);
+      if (pendingShot) {
+        return pendingShot.nuke
+          ? { mark: 'pending nuke', label: '☄', title: 'กำลังจะถูกยิงด้วยกระสุนทำลายล้าง' }
+          : { mark: 'pending', title: 'กำลังจะถูกยิง' };
+      }
+      if (event?.result === 'blocked' && event.cell === cell) return { mark: 'blocked fresh', title: 'โล่ป้องกันไว้' };
       const result = p.shots[cell];
       if (result) {
-        const fresh = event && event.cell === cell ? ' fresh' : '';
+        const fresh = event && (event.cells ? event.cells.includes(cell) : event.cell === cell) ? ' fresh' : '';
         return { mark: `${result}${fresh}`, title: result === 'hit' ? 'โดนเรือ' : 'ยิงพลาด' };
       }
       if (state.phase === 'command') {
+        if (isNukeAim(p.id, cell)) return { mark: 'aim nuke', label: '☄', title: 'เล็งกระสุนทำลายล้าง' };
         const index = selected.findIndex((s) => s.target === p.id && s.cell === cell);
         if (index >= 0) return { mark: 'aim', label: String(index + 1), title: 'เลือกไว้' };
       }
@@ -344,10 +485,12 @@
     const badge = badgeFor(p);
     let outcome = '';
     if (state.phase === 'over') outcome = state.winnerIds.includes(p.id) ? ' win' : ' lose';
+    const nuked = Boolean(event?.nuke) && event.result === 'hit';
     let struck = null;
-    if (event) struck = wiped ? 'wiped' : `struck-${event.result}`;
+    if (event) struck = wiped ? 'wiped' : `struck-${nuked ? 'nuke' : event.result}`;
+    const shielded = p.item?.type === 'shield' && state.phase !== 'over';
     // กระดานที่กำลังระเบิดยังไม่หรี่ จะได้เห็นเอฟเฟกต์ชัด
-    const classes = ['board', own && 'own', !p.alive && !wiped && 'dead', targeting && 'targetable', shooting && 'shooting', struck];
+    const classes = ['board', own && 'own', !p.alive && !wiped && !nuked && 'dead', targeting && 'targetable', shooting && 'shooting', shielded && 'shielded', struck];
     return h('section', { class: classes.filter(Boolean).join(' '), 'data-player': p.id },
       boardGrid({
         owner: p.name,
@@ -355,6 +498,9 @@
         ships: p.ships,
         overlay,
         blast: wiped,
+        areas: scansOn(p.id),
+        shield: shielded,
+        banner: nuked ? '☄️ ทำลายล้าง!' : null,
         onCell: targeting ? (cell) => toggleShot(p.id, cell) : null,
         canClick: (cell) => !p.shots[cell],
       }),
@@ -367,6 +513,7 @@
   }
 
   function toggleShot(target, cell) {
+    if (isNukeAim(target, cell)) return toast('ช่องนี้เล็งกระสุนทำลายล้างไว้แล้ว');
     const index = selected.findIndex((s) => s.target === target && s.cell === cell);
     if (index >= 0) selected.splice(index, 1);
     else if (selected.length >= me().bullets) return toast(`คุณมีกระสุน ${me().bullets} นัด (กดช่องเดิมเพื่อยกเลิก)`);
@@ -406,11 +553,18 @@
   function miniBoard(p) {
     return h('span', { class: 'mini', 'aria-hidden': 'true' }, Array.from({ length: Rules.SIZE * Rules.SIZE }, (_, cell) => {
       const aimed = selected.some((s) => s.target === p.id && s.cell === cell);
-      return h('i', { class: p.shots[cell] || (aimed ? 'aim' : '') });
+      return h('i', { class: p.shots[cell] || (isNukeAim(p.id, cell) ? 'nuke' : (aimed && 'aim') || '') });
     }));
   }
 
   function pickTarget(id) {
+    if (itemMode && itemMode !== 'shield') { // กำลังเลือกที่ใช้ไอเทม กดคนเดิมซ้ำไม่หุบ
+      if (!player(id).alive) return toast('คนนี้ตกรอบแล้ว');
+      targetView = id;
+      itemCell = null;
+      scrollAfterRender = '.stage';
+      return render();
+    }
     targetView = targetView === id && !escapeMode ? null : id; // กดคนเดิมซ้ำ = หุบ
     escapeMode = false;
     if (targetView !== null) scrollAfterRender = '.stage';
@@ -420,7 +574,7 @@
   function targetPicker(players) {
     return h('div', { class: 'picker', role: 'group', 'aria-label': 'เลือกผู้เล่นเพื่อเปิดกระดาน' },
       players.filter((p) => p.id !== state.you).map((p) => {
-        const aimed = selected.filter((s) => s.target === p.id).length;
+        const aimed = selected.filter((s) => s.target === p.id).length + (nukeAim()?.target === p.id ? 1 : 0);
         const active = targetView === p.id;
         return h('button', {
           type: 'button',
@@ -482,6 +636,8 @@
   function setEscapeMode(on) {
     escapeMode = on;
     escapeCell = null;
+    itemMode = null;
+    itemCell = null;
     scrollAfterRender = on || targetView !== null ? '.stage' : '.picker';
     render();
   }
@@ -535,11 +691,151 @@
     }, option.affordable ? `🛸 สละยานหนี (−${cost} นัด)` : `🛸 สละยานได้เมื่อมี ${cost} นัด`);
   }
 
+  // ---------- ไอเทม ----------
+
+  /** กระสุนทำลายล้างที่ฉันซื้อและเล็งไว้ในรอบนี้ */
+  function nukeAim() {
+    const item = state.phase === 'command' ? me().item : null;
+    return item?.type === 'nuke' ? item : null;
+  }
+
+  const isNukeAim = (target, cell) => nukeAim()?.target === target && nukeAim().cell === cell;
+
+  const roomItems = () => Object.keys(Rules.ITEMS).filter((type) => state.settings[Rules.ITEMS[type].setting]);
+
+  /** ตอนนี้ซื้อไอเทมชนิดนี้ได้ไหม */
+  function itemUsable(type) {
+    if (state.phase !== 'command' || !roomItems().includes(type)) return false;
+    const mine = me();
+    return mine.alive && !mine.submitted && !mine.item && mine.bullets >= Rules.ITEMS[type].cost;
+  }
+
+  function startItem(type) {
+    itemMode = type;
+    itemCell = null;
+    escapeMode = false;
+    if (targetView !== null && !player(targetView).alive) targetView = null;
+    scrollAfterRender = targetView !== null ? '.stage' : '.picker';
+    render();
+  }
+
+  function cancelItem() {
+    itemMode = null;
+    itemCell = null;
+    scrollAfterRender = targetView !== null ? '.stage' : '.picker';
+    render();
+  }
+
+  function buyItem() {
+    const type = itemMode;
+    const payload = type === 'shield' ? { type } : { type, target: targetView, cell: itemCell };
+    send('item', payload, () => {
+      itemMode = null;
+      itemCell = null;
+      if (targetView !== null) scrollAfterRender = '.stage';
+      if (type === 'radar') {
+        // เซิร์ฟเวอร์ส่งสถานะใหม่มาก่อนคำตอบเสมอ ผลสแกนล่าสุดจึงอยู่ในนั้นแล้ว
+        toast(state.myScans[state.myScans.length - 1]?.found ? '📡 พบยานในพื้นที่นี้!' : '📡 ไม่พบยานในพื้นที่นี้');
+      } else toast(type === 'shield' ? '🛡️ เปิดโล่แล้ว รอบนี้กระดานคุณปลอดภัย' : '☄️ เล็งกระสุนทำลายล้างแล้ว');
+      render();
+    });
+  }
+
+  /** กระดานเป้าตอนเลือกที่ใช้เรดาร์หรือกระสุนทำลายล้าง */
+  function itemStage() {
+    const info = ITEM_INFO[itemMode];
+    const cancel = h('button', { type: 'button', class: 'close', 'data-focus': 'item-cancel', onclick: cancelItem }, 'ยกเลิก ✕');
+    const p = player(targetView);
+    if (!p) {
+      return h('div', { class: 'prompt' },
+        h('p', null, `${info.icon} เลือกคนที่จะใช้${info.title}`),
+        h('p', null, timer()),
+        cancel,
+      );
+    }
+    const radar = itemMode === 'radar';
+    const open = (cell) => !p.shots[cell];
+    const areas = scansOn(p.id);
+    if (radar && itemCell !== null) areas.push({ cell: itemCell, kind: 'preview', label: '📡' });
+    return h('section', { class: `panel stage using ${itemMode}` },
+      h('div', { class: 'stage-head' },
+        h('h2', null, `${info.icon} ${displayName(p)}`),
+        timer(),
+        cancel,
+      ),
+      h('section', { class: 'board targetable' }, boardGrid({
+        owner: p.name,
+        focusKey: 'item-cell',
+        ships: p.ships,
+        areas,
+        overlay: (cell) => {
+          if (p.shots[cell]) return { mark: p.shots[cell], title: p.shots[cell] === 'hit' ? 'โดนเรือ' : 'ยิงพลาด' };
+          if (!radar && itemCell === cell) return { mark: 'aim nuke', label: '☄', title: 'เลือกไว้' };
+          return null;
+        },
+        onCell: (cell) => { itemCell = radar ? Rules.radarAnchor(cell) : cell; render(); },
+        canClick: radar ? (cell) => Rules.radarCells(Rules.radarAnchor(cell)).some(open) : open,
+      })),
+    );
+  }
+
+  function itemBar() {
+    const info = ITEM_INFO[itemMode];
+    const { cost } = Rules.ITEMS[itemMode];
+    const shield = itemMode === 'shield';
+    const radar = itemMode === 'radar';
+    let hint = `${info.icon} ${info.help}`;
+    if (!shield && itemCell === null) hint = radar ? 'กดบนกระดานเพื่อเลือกพื้นที่ 2×2' : 'กดช่องที่จะยิง ยานตรงนั้นจะจมทั้งลำ';
+    else if (radar) hint = `สแกนพื้นที่ ${Rules.cellName(itemCell)}–${Rules.cellName(Rules.radarCells(itemCell)[3])}`;
+    else if (!shield) hint = `ยิงช่อง ${Rules.cellName(itemCell)}`;
+    return h('div', { class: 'actions item-bar' },
+      h('span', null, hint),
+      h('div', { class: 'actions-row' },
+        shield && h('button', { type: 'button', 'data-focus': 'item-cancel', onclick: cancelItem }, 'ยกเลิก'),
+        h('button', {
+          type: 'button',
+          class: 'primary',
+          'data-focus': 'item-confirm',
+          disabled: !shield && itemCell === null,
+          onclick: buyItem,
+        }, `ยืนยันใช้ (−${cost} นัด)`),
+      ),
+    );
+  }
+
+  /** แถวปุ่มซื้อไอเทมใต้กระดาน */
+  function shopRow() {
+    const items = roomItems();
+    if (!items.length) return null;
+    const mine = me();
+    if (mine.item) {
+      const info = ITEM_INFO[mine.item.type];
+      return h('p', { class: 'used' }, `รอบนี้ใช้ ${info.icon} ${info.title} แล้ว`);
+    }
+    return h('div', { class: 'shop', role: 'group', 'aria-label': 'ซื้อไอเทมด้วยกระสุน' }, items.map((type) => {
+      const info = ITEM_INFO[type];
+      const { cost } = Rules.ITEMS[type];
+      return h('button', {
+        type: 'button',
+        class: 'item',
+        'data-item': type,
+        'data-focus': `item-${type}`,
+        title: info.help,
+        'aria-label': `${info.title} จ่าย ${cost} นัด`,
+        disabled: mine.bullets < cost,
+        onclick: () => startItem(type),
+      }, h('b', null, `${info.icon} ${info.name}`), h('small', null, `−${cost} นัด`));
+    }));
+  }
+
   /** รายการช่องที่เลือกไว้ทุกกระดาน (เพราะเปิดดูได้ทีละคน) กดเพื่อยกเลิกได้ก่อนส่ง */
   function aimList() {
-    if (!selected.length) return null;
+    const nuke = nukeAim();
+    if (!selected.length && !nuke) return null;
     const locked = me().submitted;
-    return h('div', { class: 'chips aims', role: 'group', 'aria-label': 'คำสั่งยิงของคุณ' }, selected.map((s, i) => {
+    // กระสุนทำลายล้างซื้อแล้วยกเลิกไม่ได้
+    const special = nuke && h('span', { class: 'chip aim nuke' }, `☄️ ${nameOf(nuke.target)} ${Rules.cellName(nuke.cell)}`);
+    return h('div', { class: 'chips aims', role: 'group', 'aria-label': 'คำสั่งยิงของคุณ' }, special, selected.map((s, i) => {
       const text = `${i + 1}. ${nameOf(s.target)} ${Rules.cellName(s.cell)}`;
       if (locked) return h('span', { class: 'chip aim' }, text);
       return h('button', {
@@ -672,17 +968,15 @@
   }
 
   /** สวิตช์ตัวเลือกของห้อง ใช้ทั้งหน้าตั้งค่าและห้องรอ */
-  const SWITCHES = {
-    autoBullet: ['เพิ่มกระสุน 1 นัดทุกรอบ', 'ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้เพิ่มอัตโนมัติ'],
-    shipEscape: ['ลูกเล่นสละยาน', `ยานใหญ่โดน 2 ช่อง จ่าย ${Rules.LIMITS.escapeCost} นัดให้ช่องที่เหลือหนีไปที่ใหม่`],
-  };
-
-  function settingSwitch(key, checked, attrs) {
-    const [label, help] = SWITCHES[key];
-    return h('label', { class: 'setting switch' },
-      h('span', null, label, h('small', null, help)),
-      h('input', { type: 'checkbox', 'data-setting': key, checked, ...attrs }),
-    );
+  function settingSwitches(current, attrs) {
+    return Object.entries(SWITCHES).flatMap(([key, [label, help]]) => [
+      key === Rules.ITEMS.shield.setting
+        && h('h3', { class: 'items-head' }, '🎒 ไอเทม', h('small', null, 'ซื้อด้วยกระสุนตอนวางคำสั่ง รอบละ 1 ชิ้น')),
+      h('label', { class: 'setting switch' },
+        h('span', null, label, h('small', null, help)),
+        h('input', { type: 'checkbox', 'data-setting': key, checked: current[key], ...attrs(key) }),
+      ),
+    ]);
   }
 
   function settingsPanel() {
@@ -698,7 +992,7 @@
       select('startBullets', 'กระสุนเริ่มต้นของห้องที่ฉันสร้าง', bulletChoices(), (v) => `${v} นัด`),
       select('commandSeconds', 'เวลาเขียนคำสั่งยิง', Rules.LIMITS.commandSeconds, (v) => `${v} วินาที`),
       select('turnOrder', 'ลำดับการยิง', Rules.LIMITS.turnOrders, (v) => TURN_ORDERS[v]),
-      Object.keys(SWITCHES).map((key) => settingSwitch(key, current[key], {
+      settingSwitches(current, (key) => ({
         onchange: (e) => write('localStorage', key, e.target.checked ? 'on' : null),
       })),
       h('label', { class: 'setting switch' }, 'เอฟเฟกต์เคลื่อนไหว', h('input', {
@@ -720,6 +1014,16 @@
     render();
   }
 
+  /** ปุ่มย้ายที่นั่งเดิมมาหน้านี้ แสดงเมื่อที่นั่งยังเปิดอยู่ที่อื่น */
+  function resumeCard() {
+    if (!returnCode) return null;
+    return h('div', { class: 'panel resume' },
+      h('p', { class: 'muted' }, 'ที่นั่งของคุณเปิดอยู่ในหน้าต่างอื่น'),
+      h('button', { type: 'button', class: 'primary', 'data-focus': 'resume', onclick: () => resume(returnCode, true) },
+        `↩ กลับเข้าห้อง ${returnCode} ที่หน้านี้`),
+    );
+  }
+
   function homeView() {
     const menu = (id, title, subtitle, extra = '') => h('button', {
       type: 'button',
@@ -731,9 +1035,10 @@
     const panels = { start: startPanel, mode: modePanel, settings: settingsPanel };
 
     // กดเข้าเล่นแล้ว เหลือเฉพาะแผงเข้าห้อง ไม่มีภาพยาน เมนู และกติกา
-    if (homeTab === 'start') return h('div', { class: 'home' }, startPanel());
+    if (homeTab === 'start') return h('div', { class: 'home' }, resumeCard(), startPanel());
 
     return h('div', { class: 'home' },
+      resumeCard(),
       h('div', { class: 'hero' }, h('img', { src: 'img/hero', width: 700, height: 360, alt: 'ยานรบกลางอวกาศ' })),
       h('nav', { class: 'mainmenu', 'aria-label': 'เมนูหลัก' },
         menu('mode', 'โหมดการเล่น', 'GAME MODE'),
@@ -760,6 +1065,10 @@
         h('li', null, 'ถ้ากระสุนหมดทุกคน หรือไม่มีใครยิง 3 รอบติด คนที่เหลือช่องเรือมากที่สุดชนะ'),
         h('li', null, 'ถ้าห้องเปิด "เพิ่มกระสุน 1 นัดทุกรอบ" ตั้งแต่รอบที่ 2 ทุกคนที่ยังรอดได้กระสุนเพิ่มคนละ 1 นัด'),
         h('li', null, `ถ้าห้องเปิด "สละยาน": ยานใหญ่โดน 2 ช่อง จ่าย ${Rules.LIMITS.escapeCost} นัดตอนวางคำสั่ง ให้ช่องที่เหลือหนีไปช่องว่างที่ยังไม่ถูกยิง`),
+        h('li', null, 'ไอเทม (ห้องต้องเปิดก่อน): จ่ายกระสุนตอนวางคำสั่ง ใช้ได้รอบละ 1 ชิ้น ซื้อแล้วคืนไม่ได้ คนอื่นรู้ชนิดตอนเปิดคำสั่ง',
+          h('ul', null, Object.entries(Rules.ITEMS).map(([type, { cost }]) => h('li', null,
+            h('b', null, `${ITEM_INFO[type].icon} ${ITEM_INFO[type].title}`), ` (${cost} นัด) ${ITEM_INFO[type].help}`))),
+        ),
         h('li', null, 'หัวห้องเพิ่มบอทได้ บอทเห็นข้อมูลเท่าผู้เล่นคนหนึ่ง ไม่รู้ตำแหน่งเรือที่ซ่อนอยู่'),
       ),
     );
@@ -799,7 +1108,7 @@
           p.id === state.you && h('em', null, 'คุณ'),
           p.isBot && h('em', null, BOT_LEVELS[p.level]),
           !p.connected && h('em', null, 'หลุด'),
-          p.isBot && host && h('button', {
+          (p.isBot || !p.connected) && host && h('button', {
             type: 'button',
             class: 'remove',
             'aria-label': `นำ ${p.name} ออก`,
@@ -817,7 +1126,7 @@
         && h('p', { class: 'note' }, 'กระสุนน้อย เกมมักจบเพราะกระสุนหมดก่อนเหลือผู้รอดคนเดียว'),
       select('commandSeconds', 'เวลาเขียนคำสั่งยิง', limits.commandSeconds, (v) => `${v} วินาที`),
       select('turnOrder', 'ลำดับการยิง', limits.turnOrders, (v) => TURN_ORDERS[v], String),
-      Object.keys(SWITCHES).map((key) => settingSwitch(key, settings[key], {
+      settingSwitches(settings, (key) => ({
         disabled: !host,
         'data-focus': `setting-${key}`,
         onchange: (e) => send('settings', { [key]: e.target.checked }),
@@ -942,13 +1251,19 @@
       case 'reveal': return 'ทุกคนส่งคำสั่งแล้ว เริ่มเปิดคำสั่ง';
       case 'idle': return `รอบนี้ไม่มีใครยิง (ติดต่อกัน ${event.count}/${state.limits.idleRoundsToEnd})`;
       case 'open': return `เปิดคำสั่งของ ${name(event.shooterId)} — ยิง ${event.count} นัด`;
+      case 'item': {
+        const { icon, title } = ITEM_INFO[event.item];
+        return `${icon} ${name(event.playerId)} ใช้${title} (จ่าย ${Rules.ITEMS[event.item].cost} นัด)`;
+      }
       case 'left': return `${name(event.playerId)} ออกจากเกม`;
       case 'over': return 'จบเกม';
       case 'escape': return `🛸 ${name(event.playerId)} สละยาน ยานเล็กแตกตัวหนีจากยานใหญ่ (จ่าย ${state.limits.escapeCost} นัด)`;
       case 'wipe': return `💥 ${name(event.shooterId)} เล็งครบทุกช่องของ ${name(event.target)} — ระเบิดทั้งกระดาน ${name(event.target)} ตกรอบ`;
       case 'shot': {
-        let text = `${name(event.shooterId)} ยิง ${name(event.target)} ช่อง ${Rules.cellName(event.cell)} — `;
-        if (event.result === 'hit') {
+        let text = `${name(event.shooterId)} ยิง${event.nuke ? ' ☄️ กระสุนทำลายล้างใส่' : ''} ${name(event.target)} ช่อง ${Rules.cellName(event.cell)} — `;
+        if (event.result === 'blocked') {
+          text += '🛡️ โล่ป้องกันไว้';
+        } else if (event.result === 'hit') {
           text += '💥 โดน!';
           if (event.sunk) text += ` เรือขนาด ${event.sunk} จม`;
           if (event.eliminated) text += ` ${name(event.target)} ตกรอบ`;
@@ -1046,8 +1361,10 @@
     const mine = me();
     const notice = (text) => h('div', { class: 'actions' }, aimList(), h('span', null, text));
     if (!mine.alive) return notice('คุณตกรอบแล้ว รอดูต่อได้เลย');
-    if (mine.bullets === 0) return notice('คุณไม่มีกระสุนในรอบนี้');
-    if (mine.submitted) return notice(`✓ ส่งคำสั่งแล้ว (${selected.length} นัด) รอคนอื่น`);
+    if (mine.bullets === 0 && !mine.item) return notice('คุณไม่มีกระสุนในรอบนี้');
+    const used = mine.item ? ` + ${ITEM_INFO[mine.item.type].icon}` : '';
+    if (mine.submitted) return notice(`✓ ส่งคำสั่งแล้ว (${selected.length} นัด${used}) รอคนอื่น`);
+    const nuke = nukeAim() ? ' + ☄️' : '';
     const refilled = state.settings.autoBullet && state.round > 1;
     return h('div', { class: 'actions' },
       refilled && h('em', { class: 'refill' }, '+1 กระสุน'), // ติดมุมกรอบ ไม่กินที่ปุ่ม
@@ -1060,8 +1377,9 @@
           onclick: () => { selected = []; send('draft', { shots: [] }); render(); },
         }, 'ล้าง'),
         h('button', { type: 'button', class: 'primary', onclick: () => send('submit', { shots: selected }) },
-          selected.length ? `ส่งคำสั่ง ${selected.length} นัด` : 'ไม่ยิงรอบนี้'),
+          selected.length || nuke ? `ส่งคำสั่ง ${selected.length} นัด${nuke}` : 'ไม่ยิงรอบนี้'),
       ),
+      shopRow(),
       escapeButton(),
     );
   }
@@ -1080,7 +1398,9 @@
 
     let body;
     if (state.phase === 'command') {
-      const aiming = escapeMode ? [escapeStage(), escapeBar()] : [targetStage(), actionBar()];
+      let aiming = [targetStage(), actionBar()];
+      if (escapeMode) aiming = [escapeStage(), escapeBar()];
+      else if (itemMode) aiming = [itemMode === 'shield' ? targetStage() : itemStage(), itemBar()];
       body = [targetPicker(ordered), ...aiming, ownBoard()];
     } else if (state.phase === 'reveal') {
       body = [turnStrip(), revealStage(), ownBoard(), fold('all', 'กระดานทั้งหมด', allBoards)];
@@ -1089,7 +1409,12 @@
     }
 
     const crowded = state.players.length >= 5 ? ' crowded' : '';
-    const extra = state.phase === 'command' && !escapeMode && escapeOption() ? ' escape-ready' : '';
+    // แถบคำสั่งที่มีปุ่มเพิ่ม ต้องย่อกระดานเป้าลงให้ยังอยู่ในจอเดียวกัน
+    let extra = '';
+    if (state.phase === 'command' && !escapeMode && !itemMode) {
+      if (escapeOption()) extra += ' escape-ready';
+      if (roomItems().length && me().alive && !me().submitted) extra += me().item ? ' shop-used' : ' shop-ready';
+    }
     return h('div', { class: `game phase-${state.phase}${crowded}${extra}` },
       state.phase === 'over' && winnerBar(),
       body,

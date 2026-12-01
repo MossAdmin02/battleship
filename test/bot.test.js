@@ -123,6 +123,62 @@ test('บอทล้วนเล่นจนจบได้ทุกจำน�
   }
 });
 
+test('ผลเรดาร์ช่วยคำนวณโอกาสโดน', () => {
+  const board = { shots: {}, ships: [] };
+  const area = [0, 1, 5, 6];
+  const empty = hitChances(board, [{ cells: area, found: false }]);
+  assert.ok(area.every((cell) => empty[cell] === 0));
+  assert.ok(Math.abs(empty.reduce((a, b) => a + b, 0) - 7) < 1e-9);
+
+  const found = hitChances(board, [{ cells: area, found: true }]);
+  const sum = (chances) => area.reduce((total, cell) => total + chances[cell], 0);
+  assert.ok(sum(found) >= 1 && sum(found) > sum(hitChances(board)));
+
+  // กระดานที่สละยานแล้ว ยานย้ายที่ได้ จึงไม่ใช้ผลเก่า
+  const moved = { shots: { 0: 'hit', 1: 'hit' }, ships: [], escaped: true };
+  assert.deepEqual(hitChances(moved, [{ cells: [18, 19, 23, 24], found: false }]), hitChances(moved));
+  // ผลที่ขัดกับกระดานจนไม่มีรูปแบบเหลือ ถูกทิ้ง
+  const clash = { shots: { 0: 'miss', 1: 'miss', 5: 'miss', 6: 'miss' }, ships: [] };
+  assert.deepEqual(hitChances(clash, [{ cells: area, found: true }]), hitChances(clash));
+});
+
+test('ไอเทม: บอทใช้ได้ครบทุกชนิดโดยไม่ผิดกติกา และเกมจบเสมอ', (t) => {
+  const random = seeded(11);
+  const used = { shield: 0, nuke: 0, radar: 0 };
+  for (let n = 0; n < 160; n++) {
+    const levels = Array.from({ length: 2 + (n % 5) }, () => (random() < 0.5 ? 'easy' : 'hard'));
+    const game = botGame(levels, random);
+    game.toLobby();
+    game.updateSettings(game.hostId, {
+      itemShield: true, itemNuke: true, itemRadar: true, shipEscape: n % 2 === 0, autoBullet: n % 3 === 0, startBullets: 10,
+    });
+    game.start(game.hostId);
+    game.autoPlace();
+    let guard = 6000;
+    while (game.phase !== 'over') {
+      assert.ok(guard-- > 0, `เกม ${n} ไม่จบ`);
+      if (game.phase === 'reveal') {
+        game.step();
+        continue;
+      }
+      const [bot] = game.pendingBots();
+      const view = game.view(bot.id);
+      // ผลเรดาร์ต้องไม่ทำให้บอทคิดว่าช่องที่มียานจริงเป็นไปไม่ได้
+      for (const enemy of view.players.filter((p) => p.id !== bot.id && p.alive)) {
+        if (game.player(enemy.id).escapedRound !== null) continue;
+        const chances = hitChances(enemy, view.myScans.filter((s) => s.target === enemy.id));
+        for (const cell of game.player(enemy.id).ships.flatMap(Rules.liveCells)) {
+          if (!enemy.shots[cell]) assert.ok(chances[cell] > 0, `เกม ${n} ช่อง ${cell} โอกาสเป็นศูนย์`);
+        }
+      }
+      game.botAct(bot.id);
+      if (bot.item) used[bot.item.type]++;
+    }
+  }
+  t.diagnostic(`โล่ ${used.shield} / ทำลายล้าง ${used.nuke} / เรดาร์ ${used.radar}`);
+  assert.ok(Object.values(used).every((times) => times > 20), `บอทใช้น้อยเกินไป ${JSON.stringify(used)}`);
+});
+
 test('บอทเก่งชนะบอทง่ายบ่อยกว่าชัดเจน', (t) => {
   const random = seeded(2024);
   const games = 200;

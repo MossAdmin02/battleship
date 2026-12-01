@@ -89,10 +89,11 @@ class Game {
     return this.seat({ name: `บอท ${n}`, token: null, isBot: true, level });
   }
 
+  /** หัวห้องนำบอท หรือคนที่หลุดอยู่ ออกจากห้องรอ (คนที่ออนไลน์อยู่นำออกไม่ได้) */
   removeBot(hostId, botId) {
     this.requireHost(hostId);
     if (this.phase !== 'lobby') fail('นำบอทออกได้เฉพาะในห้องรอ');
-    if (!this.players.some((p) => p.id === botId && p.isBot)) fail('ไม่พบบอทตัวนี้');
+    if (!this.players.some((p) => p.id === botId && (p.isBot || !p.connected))) fail('ไม่พบบอทตัวนี้');
     this.removePlayer(botId);
   }
 
@@ -110,6 +111,11 @@ class Game {
       this.escape(id, refuge);
       if (bot.submitted) return; // กระสุนหมดจากการสละยาน ระบบส่งคำสั่งว่างให้แล้ว
     }
+    const item = Bot.decideItem(this.view(id), bot.level, this.random);
+    if (item) {
+      this.useItem(id, item.type, item);
+      if (bot.submitted) return; // กระสุนหมดจากการซื้อไอเทม
+    }
     this.submit(id, Bot.decideShots(this.view(id), bot.level, this.random));
   }
 
@@ -124,7 +130,12 @@ class Game {
   }
 
   freshState() {
-    return { ships: [], ready: false, bullets: 0, shots: {}, alive: true, draft: [], command: [], submitted: false, submitRank: null, escapedRound: null };
+    return {
+      ships: [], ready: false, bullets: 0, shots: {}, alive: true, draft: [], command: [], submitted: false,
+      submitRank: null, escapedRound: null,
+      item: null, // ไอเทมที่ซื้อในรอบนี้ {type, target?, cell?}
+      scans: [], // ผลเรดาร์ของผู้เล่นคนนี้ เห็นคนเดียว
+    };
   }
 
   setConnected(id, connected) {
@@ -206,6 +217,12 @@ class Game {
       if (typeof shipEscape !== 'boolean') fail('การตั้งค่าสละยานไม่ถูกต้อง');
       this.settings.shipEscape = shipEscape;
     }
+    for (const { setting } of Object.values(Rules.ITEMS)) {
+      const value = settings?.[setting];
+      if (value === undefined) continue;
+      if (typeof value !== 'boolean') fail('การตั้งค่าไอเทมไม่ถูกต้อง');
+      this.settings[setting] = value;
+    }
   }
 
   start(id) {
@@ -230,7 +247,8 @@ class Game {
   rematch(id) {
     this.requireHost(id);
     if (this.phase !== 'over') fail('เกมยังไม่จบ');
-    this.players = this.players.filter((p) => !p.left && p.connected);
+    // คนที่หลุดอยู่ยังเก็บที่นั่งไว้ ถ้าหลุดนานเกินกำหนดในห้องรอจึงถูกนำออก
+    this.players = this.players.filter((p) => !p.left);
     this.ensureHost();
     this.toLobby();
   }
@@ -285,6 +303,7 @@ class Game {
       p.draft = [];
       p.command = [];
       p.submitRank = null;
+      p.item = null;
       p.submitted = !p.alive || p.bullets === 0;
     }
     this.emit({ type: 'round', round: this.round, refill });
@@ -314,6 +333,9 @@ class Game {
       if (!Number.isInteger(cell) || cell < 0 || cell >= Rules.SIZE * Rules.SIZE) fail('ช่องยิงไม่ถูกต้อง');
       if (victim.shots[cell]) fail('ช่องนี้ถูกยิงไปแล้ว');
       const key = `${target}:${cell}`;
+      if (player.item?.type === 'nuke' && player.item.target === target && player.item.cell === cell) {
+        fail('ช่องนี้เล็งกระสุนทำลายล้างไว้แล้ว');
+      }
       if (seen.has(key)) fail('เลือกช่องซ้ำ');
       seen.add(key);
       return { target, cell };
@@ -339,6 +361,48 @@ class Game {
     player.bullets -= CONFIG.escapeCost; // กระสุนที่จ่ายหายไปจากเกม
     player.draft = player.draft.slice(0, player.bullets);
     player.escapedRound = this.round;
+    if (player.bullets === 0) this.submit(id, []);
+  }
+
+  /**
+   * ซื้อไอเทมด้วยกระสุนแล้วใช้ในรอบนี้ ซื้อแล้วคืนไม่ได้ และคนอื่นยังไม่รู้จนกว่าจะเปิดคำสั่ง
+   * เรดาร์รู้ผลทันที โล่และกระสุนทำลายล้างมีผลตอนเปิดคำสั่ง
+   */
+  useItem(id, type, { target, cell } = {}) {
+    if (this.phase !== 'command') fail('ใช้ไอเทมได้เฉพาะช่วงวางคำสั่ง');
+    if (!Object.hasOwn(Rules.ITEMS, type)) fail('ไม่รู้จักไอเทมนี้');
+    const { setting, cost } = Rules.ITEMS[type];
+    if (!this.settings[setting]) fail('ห้องนี้ไม่ได้เปิดไอเทมนี้');
+    const player = this.player(id);
+    if (!player.alive || player.submitted) fail('ส่งคำสั่งหรือตกรอบแล้ว ใช้ไอเทมไม่ได้');
+    if (player.item) fail('ใช้ไอเทมได้รอบละ 1 ชิ้น');
+    if (player.bullets < cost) fail(`ต้องมีกระสุนอย่างน้อย ${cost} นัด`);
+
+    const item = { type };
+    if (type !== 'shield') {
+      const victim = this.players.find((p) => p.id === target);
+      if (!victim || !victim.alive || victim === player) fail('เป้าหมายไม่ถูกต้อง');
+      if (!Number.isInteger(cell) || cell < 0 || cell >= Rules.SIZE * Rules.SIZE) fail('ช่องไม่ถูกต้อง');
+      item.target = target;
+      if (type === 'nuke') {
+        if (victim.shots[cell]) fail('ช่องนี้ถูกยิงไปแล้ว');
+        item.cell = cell;
+      } else {
+        item.cell = Rules.radarAnchor(cell);
+        // สนเฉพาะช่องที่ยังไม่ถูกยิง ช่องที่ยิงแล้วทุกคนรู้ผลอยู่แล้ว
+        const cells = Rules.radarCells(item.cell).filter((c) => !victim.shots[c]);
+        if (!cells.length) fail('พื้นที่นี้ถูกยิงครบแล้ว');
+        const occupied = new Set(victim.ships.flatMap(Rules.liveCells));
+        const found = cells.some((c) => occupied.has(c));
+        player.scans.push({ target, cell: item.cell, cells, found, round: this.round });
+      }
+    }
+
+    player.item = item;
+    player.bullets -= cost; // กระสุนที่จ่ายหายไปจากเกม
+    player.draft = player.draft
+      .filter((s) => !(type === 'nuke' && s.target === target && s.cell === cell))
+      .slice(0, player.bullets);
     if (player.bullets === 0) this.submit(id, []);
   }
 
@@ -389,14 +453,29 @@ class Game {
       order.sort((a, b) => rank(a) - rank(b));
     }
     this.turns = order
-      .filter((p) => p.alive && p.command.length > 0)
-      .map((p) => ({ shooterId: p.id, shots: p.command }));
+      .filter((p) => p.alive)
+      .map((p) => ({ shooterId: p.id, shots: [...p.command, ...this.nukeShots(p)] }))
+      .filter((turn) => turn.shots.length > 0);
     this.order = this.turns.map((t) => t.shooterId);
     this.idleRounds = this.turns.length ? 0 : this.idleRounds + 1;
     for (const p of this.players) {
-      if (p.escapedRound === this.round && !p.left) this.emit({ type: 'escape', playerId: p.id });
+      if (p.left) continue;
+      if (p.escapedRound === this.round) this.emit({ type: 'escape', playerId: p.id });
+      // บอกแค่ว่าใครใช้ไอเทมอะไร ไม่บอกเป้าหมายและผลเรดาร์
+      if (p.item) this.emit({ type: 'item', playerId: p.id, item: p.item.type });
     }
     this.emit(this.turns.length ? { type: 'reveal' } : { type: 'idle', count: this.idleRounds });
+  }
+
+  /** กระสุนทำลายล้างยิงเป็นนัดสุดท้ายของคนซื้อ นัดธรรมดาที่เล็งยานลำเดียวกันจะได้ไม่เสียเปล่า */
+  nukeShots(player) {
+    const { type, target, cell } = player.item || {};
+    if (type !== 'nuke' || !this.players.some((p) => p.id === target && p.alive)) return [];
+    return [{ target, cell, nuke: true }];
+  }
+
+  shielded(player) {
+    return player.item?.type === 'shield';
   }
 
   /** เดินการเปิดคำสั่งหนึ่งจังหวะ: เปิดคำสั่งของคนถัดไป, ยิงหนึ่งนัด, ระเบิดกระดาน หรือจบรอบ */
@@ -433,11 +512,15 @@ class Game {
     const { pending } = this.current;
     const aim = (p, cell) => pending.findIndex((s) => s.target === p.id && s.cell === cell);
     // ลำดับของนัดใน pending ที่ทำให้กระดานนั้นจมครบ ถ้าชุดนี้ยังจมไม่ครบคืน Infinity
+    // กระสุนทำลายล้างเป็นนัดสุดท้ายของคิวเสมอ จึงไม่ทำให้กระดานอื่นจมก่อนกระดานที่เล็งครบ
     const sinksAt = (p) => Math.max(...p.ships
       .flatMap(Rules.liveCells)
       .filter((cell) => p.shots[cell] !== 'hit')
       .map((cell) => (aim(p, cell) < 0 ? Infinity : aim(p, cell))));
-    const targets = [...new Set(pending.map((s) => s.target))].map((id) => this.player(id)).filter((p) => p.alive);
+    // กระดานที่มีโล่จมไม่ได้ในรอบนี้
+    const targets = [...new Set(pending.map((s) => s.target))]
+      .map((id) => this.player(id))
+      .filter((p) => p.alive && !this.shielded(p));
     const cells = Array.from({ length: Rules.SIZE * Rules.SIZE }, (_, cell) => cell);
 
     return targets.find((victim) => cells.every((cell) => victim.shots[cell] || aim(victim, cell) >= 0)
@@ -477,7 +560,8 @@ class Game {
     const skip = (shooterId, shots) => {
       const kept = shots.filter((s) => s.target !== target);
       const shooter = this.player(shooterId);
-      shooter.bullets = Math.max(0, shooter.bullets - (shots.length - kept.length));
+      const spent = shots.filter((s) => s.target === target && !s.nuke).length; // ทำลายล้างจ่ายไปแล้ว
+      shooter.bullets = Math.max(0, shooter.bullets - spent);
       skipped += shots.length - kept.length;
       return kept;
     };
@@ -487,19 +571,29 @@ class Game {
   }
 
   /** คิดผลของกระสุนหนึ่งนัด แล้วคืนข้อมูลเหตุการณ์ (ยังไม่ประกาศ) */
-  resolveShot(shooterId, { target, cell }) {
+  resolveShot(shooterId, { target, cell, nuke }) {
     const shooter = this.player(shooterId);
     const victim = this.player(target);
-    shooter.bullets = Math.max(0, shooter.bullets - 1);
+    // กระสุนทำลายล้างจ่ายไปแล้วตอนซื้อ
+    if (!nuke) shooter.bullets = Math.max(0, shooter.bullets - 1);
+
+    const event = { type: 'shot', shooterId, target, cell, ...(nuke && { nuke: true }) };
+    // โล่กันไว้: กระสุนหายไป ช่องไม่ถูกทำเครื่องหมาย ยิงใหม่รอบหน้าได้
+    if (this.shielded(victim)) return Object.assign(event, { result: 'blocked', repeat: false });
 
     const repeat = Boolean(victim.shots[cell]);
     const ship = victim.ships.find((s) => Rules.liveCells(s).includes(cell));
     const hit = !repeat && Boolean(ship);
     if (!repeat) victim.shots[cell] = hit ? 'hit' : 'miss';
 
-    const event = { type: 'shot', shooterId, target, cell, result: hit ? 'hit' : 'miss', repeat };
+    Object.assign(event, { result: hit ? 'hit' : 'miss', repeat });
 
     if (hit) {
+      if (nuke) {
+        const rest = Rules.liveCells(ship).filter((c) => victim.shots[c] !== 'hit');
+        for (const c of rest) victim.shots[c] = 'hit';
+        event.cells = [cell, ...rest]; // ช่องที่จมในนัดนี้
+      }
       // นัดที่โดนเรือหายไปจากเกม
       if (this.isSunk(victim, ship)) event.sunk = ship.size;
       if (victim.ships.every((s) => this.isSunk(victim, s))) {
@@ -571,9 +665,15 @@ class Game {
       round: this.round,
       timeLeftMs: this.deadline ? Math.max(0, this.deadline - this.now()) : null,
       players: this.players.map((p) => {
-        const showAll = p.id === viewerId || this.phase === 'over';
-        // การสละยานของคนอื่นในรอบนี้ยังเป็นความลับจนกว่าจะเปิดคำสั่ง
-        const secret = this.phase === 'command' && p.id !== viewerId && p.escapedRound === this.round;
+        const own = p.id === viewerId;
+        const showAll = own || this.phase === 'over';
+        // การสละยานและไอเทมของคนอื่นในรอบนี้ยังเป็นความลับจนกว่าจะเปิดคำสั่ง
+        const hidden = this.phase === 'command' && !own;
+        const secret = hidden && p.escapedRound === this.round;
+        const spent = (secret ? CONFIG.escapeCost : 0) + (hidden && p.item ? Rules.ITEMS[p.item.type].cost : 0);
+        let item = null; // คนอื่นรู้แค่ชนิด ไม่รู้เป้าหมาย
+        if (own) item = p.item;
+        else if (!hidden && p.item) item = { type: p.item.type };
         return {
           id: p.id,
           name: p.name,
@@ -582,8 +682,9 @@ class Game {
           connected: p.connected,
           left: p.left,
           alive: p.alive,
-          bullets: p.bullets + (secret ? CONFIG.escapeCost : 0),
+          bullets: p.bullets + spent,
           escaped: p.escapedRound !== null && !secret,
+          item,
           ready: p.ready,
           submitted: p.submitted,
           shots: { ...p.shots },
@@ -593,6 +694,7 @@ class Game {
         };
       }),
       myShots: viewer ? (viewer.submitted ? viewer.command : viewer.draft) : [],
+      myScans: viewer ? viewer.scans : [],
       current: this.current ? { shooterId: this.current.shooterId, pending: this.current.pending.slice() } : null,
       // บอกแค่ว่าใครยิงลำดับไหน ช่องที่จะยิงของคนที่ยังไม่ถึงคิวไม่ถูกส่งไป
       reveal: this.phase === 'reveal' ? { order: this.order.slice(), waiting: this.turns.map((t) => t.shooterId) } : null,
