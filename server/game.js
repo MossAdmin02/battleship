@@ -630,8 +630,15 @@ class Game {
     if (!nuke) shooter.bullets = Math.max(0, shooter.bullets - 1);
 
     const event = { type: 'shot', shooterId, target, cell, ...(nuke && { nuke: true }) };
-    // โล่กันไว้: กระสุนหายไป ช่องไม่ถูกทำเครื่องหมาย ยิงใหม่รอบหน้าได้
-    if (this.shielded(victim)) return Object.assign(event, { result: 'blocked', repeat: false });
+    // โล่กันไว้: กระสุนเป็นของเจ้าของโล่ ช่องไม่ถูกทำเครื่องหมาย ยิงใหม่รอบหน้าได้
+    if (this.shielded(victim)) {
+      Object.assign(event, { result: 'blocked', repeat: false });
+      if (victim.alive) {
+        victim.bullets += 1;
+        event.transferred = true;
+      }
+      return event;
+    }
 
     const repeat = Boolean(victim.shots[cell]);
     const ship = victim.ships.find((s) => Rules.liveCells(s).includes(cell));

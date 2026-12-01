@@ -326,7 +326,7 @@
   const BOT_LEVELS = { easy: 'ง่าย', hard: 'เก่ง' };
   const TURN_ORDERS = { rotate: 'หมุนเวียน', fastest: 'ส่งก่อนยิงก่อน' };
   const ITEM_INFO = {
-    shield: { icon: '🛡️', name: 'โล่', title: 'โล่ป้องกันทั้งกระดาน', help: 'กันกระสุนทุกนัดที่ยิงใส่กระดานตัวเองในรอบนั้น' },
+    shield: { icon: '🛡️', name: 'โล่', title: 'โล่ป้องกันทั้งกระดาน', help: 'กันทุกนัดที่ยิงใส่กระดานคุณในรอบนั้น และได้กระสุนนั้นมา' },
     nuke: { icon: '☄️', name: 'ทำลายล้าง', title: 'กระสุนทำลายล้าง', help: 'ยิงโดนยานนัดเดียว ยานลำนั้นจมทั้งลำ' },
     radar: { icon: '📡', name: 'เรดาร์', title: 'เรดาร์ 2×2', help: 'บอกแค่ว่าพื้นที่ 2×2 มียานไหม เห็นคนเดียว' },
   };
@@ -1270,6 +1270,7 @@
         let text = `${name(event.shooterId)} ยิง${event.nuke ? ' ☄️ กระสุนทำลายล้างใส่' : ''} ${name(event.target)} ช่อง ${Rules.cellName(event.cell)} — `;
         if (event.result === 'blocked') {
           text += '🛡️ โล่ป้องกันไว้';
+          if (event.transferred) text += ` กระสุนเป็นของ ${name(event.target)}`;
         } else if (event.result === 'hit') {
           text += `💥 โดน! +${event.points} คะแนน`;
           if (event.sunk) text += ` เรือขนาด ${event.sunk} จม`;
