@@ -713,7 +713,10 @@ class Game {
 
   // ---------- มุมมองของผู้เล่นแต่ละคน ----------
 
-  /** ข้อมูลที่ส่งให้เบราว์เซอร์ ต้องไม่มีตำแหน่งเรือหรือคำสั่งลับของคนอื่น */
+  /**
+   * ข้อมูลที่ส่งให้เบราว์เซอร์ ต้องไม่มีตำแหน่งเรือหรือคำสั่งลับของคนอื่น
+   * viewerId = null คือผู้ชม เห็นเฉพาะข้อมูลที่เปิดเผยแล้ว
+   */
   view(viewerId) {
     const viewer = this.players.find((p) => p.id === viewerId);
     return {
@@ -758,7 +761,7 @@ class Game {
       myShots: viewer ? (viewer.submitted ? viewer.command : viewer.draft) : [],
       myScans: viewer ? viewer.scans : [],
       // คนที่หลุดนานจนต้องตัดสินใจ ส่งให้เฉพาะคนที่มีหน้าที่ตัดสินใจ
-      askKick: viewerId === this.decider()
+      askKick: viewer && viewerId === this.decider()
         ? this.players
           .filter((p) => p.overdue)
           .map((p) => ({ id: p.id, minutes: Math.max(0, Math.floor((this.now() - p.awaySince) / 60000)) }))

@@ -136,21 +136,46 @@
     if (lastRoom() === code) write('localStorage', 'lastRoom', null);
   }
 
+  // ห้องที่แท็บนี้กำลังดูอยู่ในฐานะผู้ชม จำไว้เพื่อกลับมาดูต่อเมื่อรีเฟรชหรือเน็ตหลุด
+  const watchedRoom = () => read('sessionStorage', 'watching');
+
   function entered(res) {
     homeError = '';
     returnCode = null;
-    write('sessionStorage', `seat:${res.code}`, res.token);
-    write('localStorage', `seat:${res.code}`, res.token);
-    write('localStorage', 'lastRoom', res.code);
+    if (res.spectator) {
+      write('sessionStorage', `seat:${res.code}`, null);
+      write('sessionStorage', 'watching', res.code);
+    } else {
+      write('sessionStorage', `seat:${res.code}`, res.token);
+      write('localStorage', `seat:${res.code}`, res.token);
+      write('localStorage', 'lastRoom', res.code);
+      write('sessionStorage', 'watching', null);
+    }
     setUrlCode(res.code);
   }
 
   function join(code, name, onFail, onOk) {
     const own = read('sessionStorage', `seat:${code}`);
     emit('join', { code, name, token: own || read('localStorage', `seat:${code}`), sameTab: Boolean(own) }, (res) => {
+      if (res.busy) { // ที่นั่งเดิมเปิดอยู่ในหน้าต่างอื่น ให้กดปุ่มย้ายมา
+        returnCode = code;
+        homeError = res.error;
+        return render();
+      }
       if (!res.ok) return onFail(res.error, res.timedOut);
       entered(res);
       onOk?.();
+    });
+  }
+
+  /** ผู้ชมกลับมาดูต่อ */
+  function rewatch(code) {
+    emit('watch', { code }, (res) => {
+      if (res.ok) return entered(res);
+      if (res.timedOut) return retryLater();
+      write('sessionStorage', 'watching', null);
+      setUrlCode('');
+      goHome(res.error);
     });
   }
 
@@ -162,6 +187,7 @@
   function restore() {
     const code = state?.code || urlCode() || lastRoom();
     if (!code) return;
+    if (watchedRoom() === code) return rewatch(code);
     if (!state && !read('sessionStorage', `seat:${code}`)) return resume(code, false);
     join(code, read('localStorage', 'name') || '', (error, timedOut) => {
       if (timedOut) return retryLater(); // เน็ตช้า ที่นั่งยังอยู่ ลองใหม่
@@ -169,7 +195,7 @@
       goHome(error);
     }, () => {
       // ช่องที่เลือกไว้ตอนหลุดยังไม่ถึงเซิร์ฟเวอร์ ส่งไปใหม่ ถ้าหมดเวลาจะได้ใช้ชุดนี้
-      if (state?.phase === 'command' && selectedRound === state.round && me().alive && !me().submitted) {
+      if (state?.phase === 'command' && selectedRound === state.round && me()?.alive && !me().submitted) {
         send('draft', { shots: selected });
       }
     });
@@ -240,9 +266,13 @@
     const playing = state && ['command', 'reveal'].includes(state.phase) && me()?.alive;
     if (playing && !window.confirm('ออกตอนนี้ถือว่าตกรอบ ยืนยันออกจากห้อง?')) return;
     const { code } = state;
+    const watching = spectating();
     send('leave', {}, () => {
-      write('localStorage', `seat:${code}`, null);
-      forgetRoom(code);
+      if (watching) write('sessionStorage', 'watching', null);
+      else {
+        write('localStorage', `seat:${code}`, null);
+        forgetRoom(code);
+      }
       setUrlCode('');
       goHome();
     });
@@ -267,6 +297,12 @@
     render();
   });
 
+  socket.on('closed', () => {
+    write('sessionStorage', 'watching', null);
+    setUrlCode('');
+    goHome('ห้องที่คุณดูอยู่ปิดแล้ว');
+  });
+
   socket.on('state', (next) => {
     lastStateAt = Date.now();
     const first = !state || state.code !== next.code;
@@ -285,14 +321,20 @@
     }
     seenSeq = seq;
 
-    if (next.phase === 'placing' && previousPhase !== 'placing') {
-      const mine = me();
+    const mine = me(); // ผู้ชมไม่มีที่นั่ง
+    if (!mine) { // ล้างสิ่งที่เลือกค้างจากตอนที่ยังเป็นผู้เล่น
+      selected = [];
+      selectedRound = null;
+      targetView = null;
+      escapeMode = false;
+      itemMode = null;
+    }
+    if (next.phase === 'placing' && previousPhase !== 'placing' && mine) {
       fleet = mine.ready ? mine.ships.slice() : [];
       holding = mine.ready ? null : 0;
       direction = 'h';
     }
-    if (next.phase === 'command') {
-      const mine = me();
+    if (next.phase === 'command' && mine) {
       const newRound = previousPhase !== 'command' || selectedRound !== next.round;
       if (newRound) {
         // เริ่มรอบใหม่: หุบกระดานเป้าไว้ก่อน เว้นแต่เหลือคู่ต่อสู้คนเดียว
@@ -321,7 +363,8 @@
 
   const me = () => state.players.find((p) => p.id === state.you);
   const player = (id) => state.players.find((p) => p.id === id);
-  const isHost = () => state.hostId === state.you;
+  const spectating = () => state?.you === null;
+  const isHost = () => !spectating() && state.hostId === state.you;
   const displayName = (p) => (p.isBot ? `🤖 ${p.name}` : p.name);
   const BOT_LEVELS = { easy: 'ง่าย', hard: 'เก่ง' };
   const TURN_ORDERS = { rotate: 'หมุนเวียน', fastest: 'ส่งก่อนยิงก่อน' };
@@ -456,7 +499,7 @@
 
   function playerBoard(p) {
     const own = p.id === state.you;
-    const targeting = state.phase === 'command' && !own && p.alive && me().alive && !me().submitted;
+    const targeting = state.phase === 'command' && !own && p.alive && me()?.alive && !me().submitted;
     const shooting = state.phase === 'reveal' && state.current?.shooterId === p.id;
     const event = ['shot', 'wipe'].includes(freshEvent?.type) && freshEvent.target === p.id ? freshEvent : null;
     const wiped = event?.type === 'wipe';
@@ -695,7 +738,7 @@
 
   /** กระสุนทำลายล้างที่ฉันซื้อและเล็งไว้ในรอบนี้ */
   function nukeAim() {
-    const item = state.phase === 'command' ? me().item : null;
+    const item = state.phase === 'command' ? me()?.item : null;
     return item?.type === 'nuke' ? item : null;
   }
 
@@ -930,6 +973,7 @@
         name.element,
         invited ? [joinRow, h('div', { class: 'or' }, 'หรือ'), createButton]
           : [createButton, h('div', { class: 'or' }, 'หรือเข้าห้องของเพื่อน'), joinRow],
+        h('p', { class: 'muted hint' }, '👁 ห้องที่เริ่มเกมแล้ว จะเข้าไปเป็นผู้ชม'),
         error,
       ),
     );
@@ -1072,8 +1116,31 @@
             h('b', null, `${ITEM_INFO[type].icon} ${ITEM_INFO[type].title}`), ` (${cost} นัด) ${ITEM_INFO[type].help}`))),
         ),
         h('li', null, 'หัวห้องเพิ่มบอทได้ บอทเห็นข้อมูลเท่าผู้เล่นคนหนึ่ง ไม่รู้ตำแหน่งเรือที่ซ่อนอยู่'),
+        h('li', null, 'ห้องที่เริ่มเกมแล้ว คนใหม่เข้าไปเป็นผู้ชมได้ ดูได้อย่างเดียว ไม่เห็นตำแหน่งยานหรือคำสั่งที่ยังเป็นความลับ'),
       ),
     );
+  }
+
+  // ---------- ผู้ชม ----------
+
+  /** ป้ายบอกว่ากำลังดูอยู่ ไม่ได้เล่น */
+  const watchNote = () => spectating() && h('p', { class: 'watching' }, '👁 คุณกำลังรับชม ดูได้อย่างเดียว');
+
+  const audience = () => (state.spectators ? `👁 ผู้ชม ${state.spectators} คน` : '');
+
+  const leaveButton = () => h('button', { type: 'button', class: 'ghost', onclick: leaveRoom },
+    spectating() ? 'เลิกดู' : 'ออกจากห้อง');
+
+  /** ผู้ชมในห้องรอ (หลังหัวห้องกดเล่นอีกรอบ) เลือกเข้ามาเล่นได้ถ้ายังไม่เต็ม */
+  function joinAsPlayer() {
+    const full = state.players.length >= state.limits.maxPlayers;
+    return h('button', {
+      type: 'button',
+      class: 'primary',
+      'data-focus': 'join-player',
+      disabled: full,
+      onclick: () => join(state.code, read('localStorage', 'name') || '', toast),
+    }, full ? 'ห้องเต็มแล้ว ดูต่อได้' : 'เข้าร่วมเป็นผู้เล่น');
   }
 
   // ---------- ห้องรอ ----------
@@ -1099,6 +1166,7 @@
     const enough = players.length >= limits.minPlayers;
 
     return h('div', { class: 'panel lobby' },
+      watchNote(),
       h('p', { class: 'muted' }, 'รหัสห้อง'),
       h('div', { class: 'code' }, state.code),
       h('button', { type: 'button', onclick: () => copyLink(link) }, 'คัดลอกลิงก์ชวนเพื่อน'),
@@ -1118,6 +1186,8 @@
           }, '✕'),
         ),
       ))),
+      state.spectators > 0 && h('p', { class: 'muted' }, audience()),
+      spectating() && joinAsPlayer(),
       host && h('div', { class: 'row' }, Object.entries(BOT_LEVELS).map(([level, label]) => h('button', {
         type: 'button',
         disabled: players.length >= limits.maxPlayers,
@@ -1136,14 +1206,29 @@
       host
         ? h('button', { type: 'button', class: 'primary', disabled: !enough, onclick: () => send('start') }, enough ? 'เริ่มเกม' : `รอผู้เล่นอย่างน้อย ${limits.minPlayers} คน`)
         : h('p', { class: 'muted' }, 'รอหัวห้องกดเริ่มเกม…'),
-      h('button', { type: 'button', class: 'ghost', onclick: leaveRoom }, 'ออกจากห้อง'),
+      leaveButton(),
       rulesBox(false),
     );
   }
 
   // ---------- วางเรือ ----------
 
+  /** ผู้ชมระหว่างวางเรือ: เห็นแค่ว่าใครพร้อมแล้ว */
+  function watchPlacingView() {
+    return h('div', { class: 'panel placing' },
+      watchNote(),
+      h('div', { class: 'status' }, h('strong', null, 'ผู้เล่นกำลังวางเรือ'), timer()),
+      h('ul', { class: 'players' }, state.players.map((p) => h('li', { class: p.connected ? '' : 'away' },
+        h('span', null, displayName(p)),
+        h('span', { class: 'tags' }, h('em', null, p.ready ? '✓ พร้อมแล้ว' : 'กำลังวาง…'), !p.connected && h('em', null, 'หลุด')),
+      ))),
+      h('p', { class: 'muted' }, audience()),
+      leaveButton(),
+    );
+  }
+
   function placingView() {
+    if (spectating()) return watchPlacingView();
     const mine = me();
     const placedAt = (index) => fleet.find((s) => s.slot === index) || null;
     // เรือที่เซิร์ฟเวอร์ส่งกลับมาไม่มี slot ให้จับคู่ตามลำดับขนาด
@@ -1225,7 +1310,8 @@
         h('div', { class: 'info' }, h('span', { class: 'nametag' }, mine.name)),
       ),
       controls,
-      h('button', { type: 'button', class: 'ghost', onclick: leaveRoom }, 'ออกจากห้อง'),
+      state.spectators > 0 && h('p', { class: 'muted' }, audience()),
+      leaveButton(),
     );
   }
 
@@ -1331,6 +1417,7 @@
     const draw = winners.length > 1;
     let verdict = '💀 คุณแพ้';
     if (won) verdict = draw ? '🤝 คุณเสมอ' : '🎉 คุณชนะ!';
+    if (spectating()) verdict = null; // ผู้ชมไม่มีแพ้ชนะ
     return [
       svg(TROPHY),
       h('p', { class: 'result-label' }, draw ? 'เสมอกัน' : 'ผู้ชนะ'),
@@ -1338,7 +1425,7 @@
       winners.length > 0 && h('p', { class: 'result-score' },
         draw ? winners.map((p) => `${p.name} ★ ${p.score}`).join(' · ') : `★ ${winners[0].score} คะแนน`),
       h('p', { class: 'muted' }, WIN_REASONS[state.winReason]),
-      h('p', { class: `verdict ${won ? 'win' : 'lose'}` }, verdict),
+      verdict && h('p', { class: `verdict ${won ? 'win' : 'lose'}` }, verdict),
       losers.length > 0 && h('ul', { class: 'losers', 'aria-label': 'ผู้แพ้' },
         losers.map((p) => h('li', null, `💀 ${p.id === state.you ? 'คุณ' : displayName(p)} แพ้ · ★ ${p.score}`))),
       h('div', { class: 'result-actions' },
@@ -1361,7 +1448,7 @@
     if (key !== resultKey) {
       resultKey = key;
       const won = state.winnerIds.includes(state.you);
-      resultDialog.classList.toggle('lose', !won);
+      resultDialog.classList.toggle('lose', !won && !spectating());
       resultDialog.replaceChildren(...resultContent(won));
     }
     if (!resultDialog.open) resultDialog.showModal();
@@ -1439,11 +1526,11 @@
   }
 
   function gameView() {
-    const mine = state.players.findIndex((p) => p.id === state.you);
+    const mine = Math.max(0, state.players.findIndex((p) => p.id === state.you));
     // กระดานตัวเองขึ้นก่อน ที่เหลือเรียงตามลำดับที่นั่ง
     const ordered = [...state.players.slice(mine), ...state.players.slice(0, mine)];
     const allBoards = () => h('div', { class: 'boards' }, ordered.map(playerBoard));
-    const ownBoard = () => fold(
+    const ownBoard = () => !spectating() && fold(
       'own',
       'กระดานของคุณ',
       () => h('div', { class: 'solo' }, playerBoard(me())),
@@ -1451,7 +1538,12 @@
     );
 
     let body;
-    if (state.phase === 'command') {
+    if (state.phase === 'command' && spectating()) {
+      body = [h('div', { class: 'prompt' },
+        h('p', null, '⌛ ผู้เล่นกำลังวางคำสั่ง'),
+        h('p', null, `รอบที่ ${state.round} · `, timer()),
+      ), allBoards()];
+    } else if (state.phase === 'command') {
       let aiming = [targetStage(), actionBar()];
       if (escapeMode) aiming = [escapeStage(), escapeBar()];
       else if (itemMode) aiming = [itemMode === 'shield' ? targetStage() : itemStage(), itemBar()];
@@ -1465,19 +1557,20 @@
     const crowded = state.players.length >= 5 ? ' crowded' : '';
     // แถบคำสั่งที่มีปุ่มเพิ่ม ต้องย่อกระดานเป้าลงให้ยังอยู่ในจอเดียวกัน
     let extra = '';
-    if (state.phase === 'command' && !escapeMode && !itemMode) {
+    if (state.phase === 'command' && !spectating() && !escapeMode && !itemMode) {
       if (escapeOption()) extra += ' escape-ready';
       if (roomItems().length && me().alive && !me().submitted) extra += me().item ? ' shop-used' : ' shop-ready';
     }
     return h('div', { class: `game phase-${state.phase}${crowded}${extra}` },
+      watchNote(),
       state.phase === 'over' && winnerBar(),
       body,
       fold('log', '📜 บันทึกเกม', () => h('div', { class: 'log' },
         h('ul', null, state.log.slice().reverse().map((e) => h('li', { class: e.type }, describe(e, e.names)))),
       )),
       h('div', { class: 'footer' },
-        h('span', null, `ห้อง ${state.code}`),
-        h('button', { type: 'button', class: 'ghost', onclick: leaveRoom }, 'ออกจากห้อง'),
+        h('span', null, `ห้อง ${state.code}`, state.spectators > 0 && ` · 👁 ${state.spectators}`),
+        leaveButton(),
       ),
     );
   }

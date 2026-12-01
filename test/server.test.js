@@ -375,3 +375,104 @@ test('หมดเวลาแล้วเกมเดินต่อเอง �
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(app.rooms.size, 0);
 });
+
+test('ผู้ชม: เข้าได้เมื่อเริ่มเกมแล้ว สั่งอะไรไม่ได้ ไม่เห็นความลับ และกลับมาดูต่อได้', async (t) => {
+  const { app, client } = await start(t);
+  const a = await client();
+  const b = await client();
+  const room = await a.send('create', { name: 'A' });
+  await b.send('join', { code: room.code, name: 'B' });
+  await a.send('settings', { startBullets: 10, itemRadar: true, itemShield: true });
+  await a.send('start');
+
+  const c = await client();
+  const watched = await c.send('join', { code: room.code.toLowerCase() });
+  assert.deepEqual(watched, { ok: true, code: room.code, spectator: true });
+  const placing = await c.until((s) => s.phase === 'placing');
+  assert.deepEqual([placing.you, placing.players.length], [null, 2]);
+  await a.until((s) => s.spectators === 1);
+
+  for (const player of [a, b]) await player.send('place', { ships: Rules.randomFleet() });
+  const enemy = (await a.until((s) => s.phase === 'command')).players[1].id;
+  await a.send('item', { type: 'radar', target: enemy, cell: 0 });
+  await a.send('draft', { shots: [{ target: enemy, cell: 3 }] });
+  await b.send('item', { type: 'shield' });
+  await c.send('sync');
+  const seen = await c.until((s) => s.phase === 'command');
+  assert.deepEqual(seen.players.map((p) => [p.ships, p.bullets, p.item]), [[[], 10, null], [[], 10, null]]);
+  assert.deepEqual([seen.myShots, seen.myScans, seen.askKick], [[], [], []]);
+
+  for (const event of ['settings', 'addBot', 'removeBot', 'absent', 'start', 'place', 'unready', 'draft', 'escape', 'item', 'submit', 'rematch']) {
+    const res = await c.send(event, { shots: [], playerId: enemy, kick: true });
+    assert.deepEqual([res.ok, res.error], [false, 'ผู้ชมดูได้อย่างเดียว'], event);
+  }
+  assert.equal((await c.send('sync')).inRoom, true);
+  assert.equal((await a.send('watch', { code: room.code })).ok, false, 'ผู้เล่นเปลี่ยนเป็นผู้ชมในห้องเดิมไม่ได้');
+
+  // หลุดแล้วจำนวนผู้ชมลด ต่อใหม่ดูต่อได้
+  c.socket.disconnect();
+  await a.until((s) => s.spectators === 0);
+  const d = await client();
+  assert.ok((await d.send('watch', { code: room.code })).ok);
+  await a.until((s) => s.spectators === 1);
+
+  // เล่นอีกรอบ: ผู้ชมยังดูห้องรอ และกดเข้าเล่นได้
+  const { game } = app.rooms.get(room.code);
+  game.finish([room.playerId], 'last');
+  await a.send('rematch');
+  await d.until((s) => s.phase === 'lobby' && s.you === null);
+  assert.ok((await d.send('watch', { code: room.code })).ok, 'ต่อใหม่ในห้องรอยังเป็นผู้ชม');
+  assert.equal(game.players.length, 2);
+  const seat = await d.send('join', { code: room.code, name: 'D' });
+  assert.ok(seat.ok && seat.playerId && !seat.spectator);
+  await a.until((s) => s.players.length === 3 && s.spectators === 0);
+  await d.until((s) => s.you === seat.playerId);
+
+  // ห้องรอที่เต็มแล้วไม่กลายเป็นผู้ชม
+  while (game.players.length < Rules.LIMITS.maxPlayers) await a.send('addBot', { level: 'easy' });
+  const late = await client();
+  const full = await late.send('join', { code: room.code, name: 'E' });
+  assert.equal(full.ok, false);
+  assert.match(full.error, /ห้องเต็ม/);
+});
+
+test('ผู้ชม: เจ้าของที่นั่งไม่กลายเป็นผู้ชม จำกัดจำนวน และได้รับแจ้งเมื่อห้องปิด', async (t) => {
+  const { app, client } = await start(t, { emptyRoomMs: 80 });
+  const a = await client();
+  const b = await client();
+  const room = await a.send('create', { name: 'A' });
+  const seat = await b.send('join', { code: room.code, name: 'B' });
+  await a.send('start');
+
+  const tab = await client();
+  const busy = await tab.send('join', { code: room.code, name: 'B', token: seat.token });
+  assert.deepEqual([busy.ok, busy.busy], [false, true]);
+
+  const watchers = [];
+  for (let i = 0; i < Rules.LIMITS.maxSpectators; i++) {
+    const w = await client();
+    assert.ok((await w.send('join', { code: room.code })).ok);
+    watchers.push(w);
+  }
+  const over = await tab.send('join', { code: room.code });
+  assert.equal(over.ok, false);
+  assert.match(over.error, /ผู้ชมเต็ม/);
+  assert.ok((await watchers[0].send('join', { code: room.code })).ok, 'คนที่ดูอยู่แล้วไม่นับซ้ำ');
+
+  // ย้ายไปสร้างห้องใหม่ ถือว่าเลิกดูห้องเดิม
+  assert.ok((await watchers[0].send('create', { name: 'W' })).ok);
+  await a.until((s) => s.spectators === Rules.LIMITS.maxSpectators - 1);
+  assert.ok((await watchers[1].send('leave')).ok);
+  await a.until((s) => s.spectators === Rules.LIMITS.maxSpectators - 2);
+  assert.equal((await watchers[1].send('sync')).inRoom, false);
+
+  // ผู้ชมไม่ทำให้ห้องร้างอยู่ต่อ
+  const closed = new Promise((resolve) => watchers[2].socket.once('closed', resolve));
+  a.socket.disconnect();
+  b.socket.disconnect();
+  await closed;
+  assert.equal(app.rooms.has(room.code), false);
+  assert.equal((await watchers[2].send('sync')).inRoom, false);
+  const gone = await watchers[2].send('watch', { code: room.code });
+  assert.equal(gone.ok, false);
+});

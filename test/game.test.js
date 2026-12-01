@@ -1001,3 +1001,49 @@ test('จำลองเกมสุ่มจำนวนมาก ต้อง�
     assert.ok(game.winnerIds.length >= 1);
   }
 });
+
+test('ผู้ชม: เห็นข้อมูลของทุกคนเท่าที่คู่ต่อสู้เห็น ไม่มีความลับของใคร', () => {
+  let compared = 0;
+  for (let n = 0; n < 60; n++) {
+    let seed = n + 11;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const game = new Game('SIM', { random });
+    const host = game.addPlayer('H');
+    for (let i = 0; i < 1 + (n % 4); i++) game.addBot(host.id, i % 2 ? 'easy' : 'hard');
+    game.updateSettings(host.id, { startBullets: 10, autoBullet: true, shipEscape: true, itemShield: true, itemNuke: true, itemRadar: true });
+    game.start(host.id);
+    game.placeShips(host.id, FLEET);
+
+    const check = () => {
+      const watch = game.view(null);
+      assert.deepEqual([watch.you, watch.myShots, watch.myScans, watch.askKick], [null, [], [], []]);
+      for (const viewer of game.players) {
+        const theirs = game.view(viewer.id);
+        const others = (view) => view.players.filter((p) => p.id !== viewer.id);
+        assert.deepEqual(others(watch), others(theirs));
+        assert.deepEqual([watch.current, watch.reveal, watch.log], [theirs.current, theirs.reveal, theirs.log]);
+        compared++;
+      }
+    };
+    for (let steps = 0; game.phase !== 'over'; steps++) {
+      assert.ok(steps < 3000, 'เกมไม่จบ');
+      if (game.phase === 'command') {
+        const bot = game.pendingBots()[0];
+        if (bot) game.botAct(bot.id);
+        else game.submit(host.id, []);
+      } else game.step();
+      check();
+    }
+  }
+  assert.ok(compared > 1000);
+});
+
+test('ผู้ชม: ไม่ถูกถามเรื่องเตะคนหลุด แม้ไม่มีผู้เล่นออนไลน์เลย', () => {
+  const { game, players } = setup(2);
+  for (const p of players) {
+    game.setConnected(p.id, false);
+    game.markOverdue(p.id);
+  }
+  assert.equal(game.decider(), null);
+  assert.deepEqual(game.view(null).askKick, []);
+});

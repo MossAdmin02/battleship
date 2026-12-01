@@ -41,7 +41,7 @@ function createApp(options = {}) {
 
   const server = http.createServer(app);
   const io = new Server(server, { maxHttpBufferSize: 16 * 1024 });
-  const rooms = new Map(); // code -> { game, sockets: Map<playerId, socket>, timer, timerKey, emptyTimer, graceTimers }
+  const rooms = new Map(); // code -> { game, sockets: Map<playerId, socket>, watchers: Set<socket>, timer, ... }
 
   function newCode() {
     let code;
@@ -56,6 +56,7 @@ function createApp(options = {}) {
     const room = {
       game: new Game(newCode()),
       sockets: new Map(),
+      watchers: new Set(), // ผู้ชม ไม่มีที่นั่งในเกม
       hostTimers: new Map(),
       awayTimers: new Map(),
       timer: null,
@@ -74,6 +75,11 @@ function createApp(options = {}) {
     clearTimeout(room.botTimer);
     clearTimeout(room.emptyTimer);
     for (const timer of [...room.hostTimers.values(), ...room.awayTimers.values()]) clearTimeout(timer);
+    for (const socket of room.watchers) {
+      socket.data = {};
+      socket.emit('closed');
+    }
+    room.watchers.clear();
     rooms.delete(room.game.code);
   }
 
@@ -160,11 +166,18 @@ function createApp(options = {}) {
     }, delay);
   }
 
+  /** มุมมองของผู้เล่นหรือผู้ชม (playerId = null) พร้อมจำนวนผู้ชมของห้อง */
+  const viewFor = (room, playerId) => ({ ...room.game.view(playerId), spectators: room.watchers.size });
+
   function update(room) {
     if (!rooms.has(room.game.code)) return;
     schedule(room);
     scheduleBots(room);
-    for (const [playerId, socket] of room.sockets) socket.emit('state', room.game.view(playerId));
+    for (const [playerId, socket] of room.sockets) socket.emit('state', viewFor(room, playerId));
+    if (room.watchers.size) {
+      const view = viewFor(room, null);
+      for (const socket of room.watchers) socket.emit('state', view);
+    }
     watchAbsent(room);
     watchEmpty(room);
   }
@@ -221,12 +234,31 @@ function createApp(options = {}) {
     return { code: room.game.code, token: player.token, playerId: player.id };
   }
 
+  /** เข้าชมห้อง ดูได้อย่างเดียว ไม่ได้ที่นั่งในเกม */
+  function watch(socket, room) {
+    const here = socket.data.code === room.game.code;
+    if (here && !socket.data.watching) throw new GameError('คุณอยู่ในห้องนี้แล้ว');
+    if (!here) {
+      const { maxSpectators } = Rules.LIMITS;
+      if (room.watchers.size >= maxSpectators) throw new GameError(`ผู้ชมเต็มแล้ว (สูงสุด ${maxSpectators} คน)`);
+      leave(socket);
+      room.watchers.add(socket);
+      socket.data = { code: room.game.code, watching: true };
+    }
+    update(room);
+    return { code: room.game.code, spectator: true };
+  }
+
   /** ออกจากห้องปัจจุบันแบบตั้งใจ */
   function leave(socket) {
-    const { code, playerId } = socket.data;
+    const { code, playerId, watching } = socket.data;
     socket.data = {};
     const room = rooms.get(code);
     if (!room) return;
+    if (watching) {
+      room.watchers.delete(socket);
+      return update(room);
+    }
     room.sockets.delete(playerId);
     room.game.removePlayer(playerId);
     if (!room.game.hasHumans()) destroyRoom(room); // เหลือแต่บอทก็ปิดห้อง
@@ -235,7 +267,8 @@ function createApp(options = {}) {
 
   /** การเชื่อมต่อหลุด: ยังเก็บที่นั่งไว้ให้กลับเข้ามาได้ */
   function disconnect(socket) {
-    const { code, playerId } = socket.data;
+    const { code, playerId, watching } = socket.data;
+    if (watching) return leave(socket);
     const room = rooms.get(code);
     if (!room || room.sockets.get(playerId) !== socket) return;
     room.sockets.delete(playerId);
@@ -268,6 +301,7 @@ function createApp(options = {}) {
       on(event, (payload) => {
         const room = rooms.get(socket.data.code);
         if (!room) throw new GameError('คุณไม่ได้อยู่ในห้อง');
+        if (socket.data.watching) throw new GameError('ผู้ชมดูได้อย่างเดียว');
         handler(room.game, socket.data.playerId, payload);
         update(room);
         return {};
@@ -299,12 +333,24 @@ function createApp(options = {}) {
         return result;
       }
 
-      if (socket.data.code === room.game.code) throw new GameError('คุณอยู่ในห้องนี้แล้ว');
+      if (socket.data.code === room.game.code && !socket.data.watching) throw new GameError('คุณอยู่ในห้องนี้แล้ว');
+      // ห้องที่เริ่มเกมแล้ว คนใหม่เข้าได้แค่เป็นผู้ชม คนที่มีที่นั่งอยู่ต้องย้ายที่นั่งมาแทน (resume)
+      if (room.game.phase !== 'lobby') {
+        if (seat) return { ok: false, busy: true, error: 'ที่นั่งเดิมของคุณเปิดอยู่ในหน้าต่างอื่น' };
+        return watch(socket, room);
+      }
       const player = room.game.addPlayer(name);
       leave(socket);
       const result = attach(socket, room, player);
       update(room);
       return result;
+    });
+
+    /** ผู้ชมที่หลุดแล้วต่อใหม่ กลับมาดูต่อ ไม่สร้างผู้เล่น แม้ห้องกลับไปรออยู่แล้ว */
+    on('watch', ({ code }) => {
+      const room = rooms.get(String(code ?? '').trim().toUpperCase());
+      if (!room) throw new GameError('ห้องที่คุณดูอยู่ปิดแล้ว');
+      return watch(socket, room);
     });
 
     /** กลับเข้าที่นั่งเดิมด้วย token เท่านั้น ไม่สร้างผู้เล่นใหม่ (ใช้ตอนเปิดหน้าเว็บใหม่) */
@@ -336,8 +382,9 @@ function createApp(options = {}) {
     /** หน้าเว็บที่กลับมาจากพื้นหลังขอสถานะล่าสุด และใช้ตรวจว่าการเชื่อมต่อยังใช้ได้จริง */
     on('sync', () => {
       const room = rooms.get(socket.data.code);
-      const inRoom = Boolean(room) && room.sockets.get(socket.data.playerId) === socket;
-      if (inRoom) socket.emit('state', room.game.view(socket.data.playerId));
+      const watching = Boolean(room?.watchers.has(socket));
+      const inRoom = watching || room?.sockets.get(socket.data.playerId) === socket;
+      if (inRoom) socket.emit('state', viewFor(room, watching ? null : socket.data.playerId));
       return { inRoom };
     });
 
