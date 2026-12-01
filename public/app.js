@@ -369,7 +369,7 @@
   const BOT_LEVELS = { easy: 'ง่าย', hard: 'เก่ง' };
   const TURN_ORDERS = { rotate: 'หมุนเวียน', fastest: 'ส่งก่อนยิงก่อน' };
   const ITEM_INFO = {
-    shield: { icon: '🛡️', name: 'โล่', title: 'โล่ป้องกันทั้งกระดาน', help: 'กันทุกนัดที่ยิงใส่กระดานคุณในรอบนั้น และได้กระสุนนั้นมา' },
+    shield: { icon: '🛡️', name: 'โล่', title: 'โล่ป้องกันทั้งกระดาน', help: 'กันทุกนัดที่ยิงใส่กระดานคุณในรอบนั้น และได้กระสุนนั้นมา ใช้ได้เกมละ 1 ครั้ง' },
     nuke: { icon: '☄️', name: 'ทำลายล้าง', title: 'กระสุนทำลายล้าง', help: 'ยิงโดนยานนัดเดียว ยานลำนั้นจมทั้งลำ' },
     radar: { icon: '📡', name: 'เรดาร์', title: 'เรดาร์ 2×2', help: 'บอกแค่ว่าพื้นที่ 2×2 มียานไหม เห็นคนเดียว' },
   };
@@ -746,9 +746,12 @@
 
   const roomItems = () => Object.keys(Rules.ITEMS).filter((type) => state.settings[Rules.ITEMS[type].setting]);
 
+  /** ไอเทมของห้องที่ฉันยังมีให้ซื้อ (แบบเกมละครั้งที่ใช้ไปแล้วไม่แสดงอีก) */
+  const shopItems = () => roomItems().filter((type) => !state.myUsedUp.includes(type));
+
   /** ตอนนี้ซื้อไอเทมชนิดนี้ได้ไหม */
   function itemUsable(type) {
-    if (state.phase !== 'command' || !roomItems().includes(type)) return false;
+    if (state.phase !== 'command' || !shopItems().includes(type)) return false;
     const mine = me();
     return mine.alive && !mine.submitted && !mine.item && mine.bullets >= Rules.ITEMS[type].cost;
   }
@@ -848,13 +851,13 @@
 
   /** แถวปุ่มซื้อไอเทมใต้กระดาน */
   function shopRow() {
-    const items = roomItems();
-    if (!items.length) return null;
     const mine = me();
     if (mine.item) {
       const info = ITEM_INFO[mine.item.type];
       return h('p', { class: 'used' }, `รอบนี้ใช้ ${info.icon} ${info.title} แล้ว`);
     }
+    const items = shopItems();
+    if (!items.length) return null;
     return h('div', { class: 'shop', role: 'group', 'aria-label': 'ซื้อไอเทมด้วยกระสุน' }, items.map((type) => {
       const info = ITEM_INFO[type];
       const { cost } = Rules.ITEMS[type];
@@ -1559,7 +1562,10 @@
     let extra = '';
     if (state.phase === 'command' && !spectating() && !escapeMode && !itemMode) {
       if (escapeOption()) extra += ' escape-ready';
-      if (roomItems().length && me().alive && !me().submitted) extra += me().item ? ' shop-used' : ' shop-ready';
+      if (me().alive && !me().submitted) {
+        if (me().item) extra += ' shop-used';
+        else if (shopItems().length) extra += ' shop-ready';
+      }
     }
     return h('div', { class: `game phase-${state.phase}${crowded}${extra}` },
       watchNote(),

@@ -154,7 +154,8 @@ function decideItem(view, level, random = Math.random) {
   const me = view.players.find((p) => p.id === view.you);
   if (!me || !me.alive || me.submitted || me.item) return null;
   const types = Object.keys(Rules.ITEMS)
-    .filter((type) => view.settings[Rules.ITEMS[type].setting] && me.bullets >= Rules.ITEMS[type].cost);
+    .filter((type) => view.settings[Rules.ITEMS[type].setting] && !view.myUsedUp.includes(type)
+      && me.bullets >= Rules.ITEMS[type].cost);
   const enemies = view.players.filter((p) => p.id !== me.id && p.alive);
   if (!types.length || !enemies.length) return null;
   const open = (board) => Array.from({ length: CELLS }, (_, cell) => cell).filter((cell) => !board.shots[cell]);

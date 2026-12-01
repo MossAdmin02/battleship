@@ -175,6 +175,7 @@ class Game {
       submitRank: null, escapedRound: null,
       score: 0, // ยิงโดนช่องละ 1 คะแนน
       item: null, // ไอเทมที่ซื้อในรอบนี้ {type, target?, cell?}
+      usedUp: [], // ไอเทมแบบเกมละครั้งที่ใช้ไปแล้ว
       scans: [], // ผลเรดาร์ของผู้เล่นคนนี้ เห็นคนเดียว
     };
   }
@@ -415,10 +416,11 @@ class Game {
   useItem(id, type, { target, cell } = {}) {
     if (this.phase !== 'command') fail('ใช้ไอเทมได้เฉพาะช่วงวางคำสั่ง');
     if (!Object.hasOwn(Rules.ITEMS, type)) fail('ไม่รู้จักไอเทมนี้');
-    const { setting, cost } = Rules.ITEMS[type];
+    const { setting, cost, once } = Rules.ITEMS[type];
     if (!this.settings[setting]) fail('ห้องนี้ไม่ได้เปิดไอเทมนี้');
     const player = this.player(id);
     if (!player.alive || player.submitted) fail('ส่งคำสั่งหรือตกรอบแล้ว ใช้ไอเทมไม่ได้');
+    if (player.usedUp.includes(type)) fail('ไอเทมนี้ใช้ได้เกมละ 1 ครั้ง คุณใช้ไปแล้ว');
     if (player.item) fail('ใช้ไอเทมได้รอบละ 1 ชิ้น');
     if (player.bullets < cost) fail(`ต้องมีกระสุนอย่างน้อย ${cost} นัด`);
 
@@ -443,6 +445,7 @@ class Game {
     }
 
     player.item = item;
+    if (once) player.usedUp.push(type);
     player.bullets -= cost; // กระสุนที่จ่ายหายไปจากเกม
     player.draft = player.draft
       .filter((s) => !(type === 'nuke' && s.target === target && s.cell === cell))
@@ -760,6 +763,7 @@ class Game {
       }),
       myShots: viewer ? (viewer.submitted ? viewer.command : viewer.draft) : [],
       myScans: viewer ? viewer.scans : [],
+      myUsedUp: viewer ? viewer.usedUp : [],
       // คนที่หลุดนานจนต้องตัดสินใจ ส่งให้เฉพาะคนที่มีหน้าที่ตัดสินใจ
       askKick: viewer && viewerId === this.decider()
         ? this.players

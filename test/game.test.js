@@ -712,7 +712,36 @@ test('ไอเทม: เงื่อนไขที่ใช้ไม่ได
   assert.throws(() => game.useItem(a.id, 'shield'), /ช่วงวางคำสั่ง/);
   reveal(game);
   a.bullets = 10;
-  game.useItem(a.id, 'shield'); // รอบใหม่ใช้ได้อีก
+  game.useItem(a.id, 'shield'); // รอบใหม่ใช้ไอเทมได้อีก
+});
+
+test('โล่: ใช้ได้คนละครั้งต่อเกม ไอเทมอื่นซื้อซ้ำได้ เริ่มเกมใหม่ได้คืน', () => {
+  const { game, players: [a, b] } = itemSetup();
+  const nextRound = () => {
+    for (const p of game.players) if (!p.submitted) game.submit(p.id, []);
+    reveal(game);
+    for (const p of game.players) p.bullets = 10;
+  };
+  game.useItem(a.id, 'shield');
+  assert.deepEqual(game.view(a.id).myUsedUp, ['shield']);
+  assert.deepEqual([game.view(b.id).myUsedUp, game.view(null).myUsedUp], [[], []], 'คนอื่นไม่เห็นรายการของเรา');
+  game.useItem(b.id, 'radar', { target: a.id, cell: 0 });
+  nextRound();
+
+  assert.throws(() => game.useItem(a.id, 'shield'), /เกมละ 1 ครั้ง/);
+  assert.deepEqual([a.bullets, a.item], [10, null], 'ใช้ไม่สำเร็จต้องไม่เสียกระสุน');
+  game.useItem(b.id, 'radar', { target: a.id, cell: 0 }); // เรดาร์ซื้อซ้ำได้
+  game.useItem(a.id, 'nuke', { target: b.id, cell: 24 });
+  nextRound();
+  game.useItem(a.id, 'nuke', { target: b.id, cell: 23 }); // ทำลายล้างซื้อซ้ำได้
+  game.useItem(b.id, 'shield'); // ของ B ยังไม่เคยใช้
+
+  game.finish([a.id], 'last');
+  game.rematch(a.id);
+  game.start(a.id);
+  for (const p of game.players) game.placeShips(p.id, FLEET);
+  assert.deepEqual(game.view(a.id).myUsedUp, []);
+  game.useItem(a.id, 'shield');
 });
 
 test('เรดาร์: บอกแค่มีหรือไม่มียาน รู้ทันที และเห็นคนเดียว', () => {
@@ -941,7 +970,7 @@ test('จำลองเกมสุ่มแบบมีไอเทม: ผล
         if (fast.phase !== 'command') break;
         const victims = fast.players.filter((v) => v.alive && v !== p);
         const type = pickFrom(['shield', 'nuke', 'radar', null]);
-        if (type && p.bullets >= Rules.ITEMS[type].cost) {
+        if (type && !p.usedUp.includes(type) && p.bullets >= Rules.ITEMS[type].cost) {
           const victim = pickFrom(victims);
           const cell = pickFrom(ALL_CELLS.filter((c) => !victim.shots[c]));
           for (const game of [slow, fast]) game.useItem(p.id, type, { target: victim.id, cell });

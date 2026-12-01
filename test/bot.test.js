@@ -155,6 +155,7 @@ test('ไอเทม: บอทใช้ได้ครบทุกชนิด
     game.start(game.hostId);
     game.autoPlace();
     let guard = 6000;
+    const shielded = new Set(); // บอทที่ใช้โล่ไปแล้วในเกมนี้
     while (game.phase !== 'over') {
       assert.ok(guard-- > 0, `เกม ${n} ไม่จบ`);
       if (game.phase === 'reveal') {
@@ -173,6 +174,10 @@ test('ไอเทม: บอทใช้ได้ครบทุกชนิด
       }
       game.botAct(bot.id);
       if (bot.item) used[bot.item.type]++;
+      if (bot.item?.type === 'shield') {
+        assert.ok(!shielded.has(bot.id), `เกม ${n} บอทใช้โล่ซ้ำ`);
+        shielded.add(bot.id);
+      }
     }
   }
   t.diagnostic(`โล่ ${used.shield} / ทำลายล้าง ${used.nuke} / เรดาร์ ${used.radar}`);
