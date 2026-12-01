@@ -21,6 +21,7 @@ class Game {
     this.settings = { ...Rules.DEFAULT_SETTINGS };
     this.seq = 0;
     this.nextId = 1;
+    this.kicked = new Set(); // token ของคนที่ถูกนำออก จะได้ไม่พากลับเข้าห้องเองอัตโนมัติ
     this.resetRound();
     this.phase = 'lobby';
   }
@@ -61,7 +62,8 @@ class Game {
   }
 
   seat(fields) {
-    const player = { id: this.nextId++, connected: true, left: false, ...fields, ...this.freshState() };
+    // awaySince = หลุดตั้งแต่เมื่อไร, overdue = หลุดนานจนต้องถามหัวห้อง (คงไว้ข้ามเกมได้)
+    const player = { id: this.nextId++, connected: true, left: false, awaySince: null, overdue: false, ...fields, ...this.freshState() };
     this.players.push(player);
     return player;
   }
@@ -94,7 +96,45 @@ class Game {
     this.requireHost(hostId);
     if (this.phase !== 'lobby') fail('นำบอทออกได้เฉพาะในห้องรอ');
     if (!this.players.some((p) => p.id === botId && (p.isBot || !p.connected))) fail('ไม่พบบอทตัวนี้');
-    this.removePlayer(botId);
+    this.kick(botId);
+  }
+
+  // ---------- ผู้เล่นที่หลุด ----------
+
+  /** คนที่ตัดสินใจเรื่องผู้เล่นหลุด: หัวห้อง ถ้าหัวห้องหลุดเป็นคนถัดไปตามที่นั่งที่ยังออนไลน์ */
+  decider() {
+    const from = Math.max(0, this.players.findIndex((p) => p.id === this.hostId));
+    for (let step = 0; step < this.players.length; step++) {
+      const player = this.players[(from + step) % this.players.length];
+      if (!player.isBot && !player.left && player.connected) return player.id;
+    }
+    return null;
+  }
+
+  /** หลุดครบเวลาแล้ว รอคนตัดสินใจว่าจะเตะออกไหม */
+  markOverdue(id) {
+    const player = this.players.find((p) => p.id === id);
+    if (player && !player.isBot && !player.left && !player.connected) player.overdue = true;
+  }
+
+  /** คำตอบว่าจะเตะคนที่หลุดนานออกไหม ถ้าไม่เตะ เซิร์ฟเวอร์จะนับเวลาใหม่อีกรอบ */
+  resolveAbsent(byId, targetId, kick) {
+    if (byId !== this.decider()) fail('เฉพาะหัวห้องเท่านั้น');
+    const target = this.players.find((p) => p.id === targetId);
+    if (!target || !target.overdue) fail('ผู้เล่นคนนี้กลับมาแล้ว หรือมีคำตอบไปแล้ว');
+    if (typeof kick !== 'boolean') fail('คำตอบไม่ถูกต้อง');
+    target.overdue = false;
+    if (kick) this.kick(targetId);
+  }
+
+  kick(id) {
+    const player = this.player(id);
+    if (player.token) this.kicked.add(player.token);
+    this.removePlayer(id, true);
+  }
+
+  wasKicked(token) {
+    return this.kicked.has(token);
   }
 
   /** บอทที่ยังไม่ได้ส่งคำสั่งในรอบนี้ */
@@ -133,13 +173,17 @@ class Game {
     return {
       ships: [], ready: false, bullets: 0, shots: {}, alive: true, draft: [], command: [], submitted: false,
       submitRank: null, escapedRound: null,
+      score: 0, // ยิงโดนช่องละ 1 คะแนน
       item: null, // ไอเทมที่ซื้อในรอบนี้ {type, target?, cell?}
       scans: [], // ผลเรดาร์ของผู้เล่นคนนี้ เห็นคนเดียว
     };
   }
 
   setConnected(id, connected) {
-    this.player(id).connected = connected;
+    const player = this.player(id);
+    if (connected) Object.assign(player, { awaySince: null, overdue: false });
+    else if (player.connected) player.awaySince = this.now();
+    player.connected = connected;
   }
 
   /** ย้ายหัวห้องให้คนที่ยังออนไลน์ ถ้าหัวห้องปัจจุบันไม่อยู่แล้ว */
@@ -147,12 +191,11 @@ class Game {
     const host = this.players.find((p) => p.id === this.hostId);
     if (host && !host.left && host.connected) return;
     const present = this.players.filter((p) => !p.left && !p.isBot);
-    const next = present.find((p) => p.connected) || present[0];
-    this.hostId = next ? next.id : null;
+    this.hostId = this.decider() ?? present[0]?.id ?? null;
   }
 
-  /** ผู้เล่นออกจากห้อง (ใช้ได้ทุกช่วงของเกม) */
-  removePlayer(id) {
+  /** ผู้เล่นออกจากห้อง (ใช้ได้ทุกช่วงของเกม) kicked = ถูกหัวห้องนำออก */
+  removePlayer(id, kicked = false) {
     const player = this.players.find((p) => p.id === id);
     if (!player || player.left) return;
 
@@ -170,6 +213,7 @@ class Game {
     const wasAlive = player.alive;
     player.left = true;
     player.connected = false;
+    player.overdue = false;
     this.ensureHost();
     if (this.phase === 'over') return;
 
@@ -180,7 +224,7 @@ class Game {
       if (this.current.shooterId === id) this.current = null;
       else this.current.pending = this.current.pending.filter((s) => s.target !== id);
     }
-    if (wasAlive) this.emit({ type: 'left', playerId: id });
+    if (wasAlive) this.emit({ type: 'left', playerId: id, ...(kicked && { kicked }) });
     if (this.checkLastStanding()) return;
     if (this.phase === 'command') this.maybeReveal();
   }
@@ -533,14 +577,22 @@ class Game {
    */
   wipe(victim) {
     const { shooterId, pending } = this.current;
+    const gains = new Map(); // คะแนนที่แต่ละคนได้จากการระเบิดครั้งนี้
     const resolve = (id, shots) => shots.filter((shot) => {
       if (shot.target !== victim.id) return true;
-      this.resolveShot(id, shot);
+      const { points } = this.resolveShot(id, shot);
+      if (points) gains.set(id, (gains.get(id) || 0) + points);
       return false;
     });
     this.current.pending = resolve(shooterId, pending);
     for (const turn of this.turns) turn.shots = resolve(turn.shooterId, turn.shots);
-    this.emit({ type: 'wipe', shooterId, target: victim.id, count: pending.length - this.current.pending.length });
+    this.emit({
+      type: 'wipe',
+      shooterId,
+      target: victim.id,
+      count: pending.length - this.current.pending.length,
+      gains: [...gains].map(([playerId, points]) => ({ playerId, points })),
+    });
     // ยังไม่จบเกมทันที ให้ผู้เล่นได้เห็นระเบิดก่อน แล้ว step ถัดไปค่อยตัดสิน
   }
 
@@ -594,6 +646,8 @@ class Game {
         for (const c of rest) victim.shots[c] = 'hit';
         event.cells = [cell, ...rest]; // ช่องที่จมในนัดนี้
       }
+      event.points = event.cells?.length ?? 1; // ช่องละ 1 คะแนน ทำลายล้างได้ตามจำนวนช่องที่ทำลาย
+      shooter.score += event.points;
       // นัดที่โดนเรือหายไปจากเกม
       if (this.isSunk(victim, ship)) event.sunk = ship.size;
       if (victim.ships.every((s) => this.isSunk(victim, s))) {
@@ -684,6 +738,7 @@ class Game {
           alive: p.alive,
           bullets: p.bullets + spent,
           escaped: p.escapedRound !== null && !secret,
+          score: p.score,
           item,
           ready: p.ready,
           submitted: p.submitted,
@@ -695,6 +750,12 @@ class Game {
       }),
       myShots: viewer ? (viewer.submitted ? viewer.command : viewer.draft) : [],
       myScans: viewer ? viewer.scans : [],
+      // คนที่หลุดนานจนต้องตัดสินใจ ส่งให้เฉพาะคนที่มีหน้าที่ตัดสินใจ
+      askKick: viewerId === this.decider()
+        ? this.players
+          .filter((p) => p.overdue)
+          .map((p) => ({ id: p.id, minutes: Math.max(0, Math.floor((this.now() - p.awaySince) / 60000)) }))
+        : [],
       current: this.current ? { shooterId: this.current.shooterId, pending: this.current.pending.slice() } : null,
       // บอกแค่ว่าใครยิงลำดับไหน ช่องที่จะยิงของคนที่ยังไม่ถึงคิวไม่ถูกส่งไป
       reveal: this.phase === 'reveal' ? { order: this.order.slice(), waiting: this.turns.map((t) => t.shooterId) } : null,

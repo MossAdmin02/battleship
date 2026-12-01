@@ -487,7 +487,7 @@ test('จำลองเกมสุ่ม: ผลเมื่อระเบิ
     const slow = build();
     slow.findCoveredBoard = () => null;
     // กระดานที่ตกรอบแล้วไม่เทียบเครื่องหมาย (ระเบิดทำเครื่องหมายครบ ส่วนการข้ามนัดไม่ทำ)
-    const summary = (g) => g.players.map((p) => [p.alive, p.bullets, p.alive ? p.shots : null]);
+    const summary = (g) => g.players.map((p) => [p.alive, p.bullets, p.score, p.alive ? p.shots : null]);
 
     for (let round = 0; fast.phase !== 'over'; round++) {
       assert.ok(round < 500, 'เกมไม่จบ');
@@ -821,6 +821,95 @@ test('โล่: กระดานที่เล็งครบทุกช่
   assert.ok(!game.log.some((e) => e.type === 'wipe'));
 });
 
+test('คะแนน: ยิงโดนช่องละ 1 พลาด ช่องซ้ำ และโดนโล่ไม่ได้ เริ่มเกมใหม่นับใหม่', () => {
+  const { game, players: [a, b, c] } = itemSetup(3);
+  game.submit(a.id, at(c, 0, 24)); // โดน 1 พลาด 1
+  game.submit(b.id, at(c, 0)); // ช่องซ้ำ
+  game.submit(c.id, at(a, 0, 1));
+  reveal(game);
+  assert.deepEqual([a.score, b.score, c.score], [1, 0, 2]);
+  assert.deepEqual(game.view(b.id).players.map((p) => p.score), [1, 0, 2]);
+  assert.deepEqual(game.log.filter((e) => e.points).map((e) => e.points), [1, 1, 1]);
+
+  game.useItem(a.id, 'shield');
+  game.submit(a.id, []);
+  game.submit(b.id, at(a, 5));
+  game.submit(c.id, []);
+  reveal(game);
+  assert.equal(b.score, 0);
+
+  game.finish([a.id], 'last');
+  assert.equal(game.view(a.id).players[2].score, 2, 'จบเกมแล้วยังเห็นคะแนน');
+  game.rematch(a.id);
+  assert.deepEqual(game.players.map((p) => p.score), [0, 0, 0]);
+});
+
+test('คะแนน: กระสุนทำลายล้างได้ตามจำนวนช่องที่ทำลาย', () => {
+  const { game, players: [a, b] } = itemSetup();
+  b.shots[0] = 'hit'; // ยานใหญ่โดนไปแล้ว 1 ช่อง เหลือให้ทำลาย 2 ช่อง
+  game.useItem(a.id, 'nuke', { target: b.id, cell: 1 });
+  game.submit(a.id, []);
+  game.submit(b.id, []);
+  reveal(game);
+  assert.equal(a.score, 2);
+  game.useItem(b.id, 'nuke', { target: a.id, cell: 0 }); // ยังไม่โดนเลย ได้ครบ 3
+  game.submit(b.id, []);
+  game.submit(a.id, []);
+  reveal(game);
+  assert.equal(b.score, 3);
+  a.bullets = 10;
+  game.useItem(a.id, 'nuke', { target: b.id, cell: 24 }); // พลาด
+  game.submit(a.id, []);
+  game.submit(b.id, []);
+  reveal(game);
+  assert.equal(a.score, 2);
+});
+
+test('คะแนน: ระเบิดทั้งกระดาน คนยิงแต่ละคนได้ตามช่องที่โดนของตัวเอง', () => {
+  const { game, players: [a, b, c] } = setup(3, { startBullets: 10 });
+  // ช่อง 10-24 ของ B เปิดแล้ว เหลือช่องยานอีก 5 ช่องใน 10 ช่องแรก
+  for (const cell of ALL_CELLS.slice(10)) b.shots[cell] = SHIP_CELLS.includes(cell) ? 'hit' : 'miss';
+  a.bullets = 25;
+  game.submit(a.id, at(b, ...ALL_CELLS.slice(0, 10)));
+  game.submit(b.id, []);
+  game.submit(c.id, at(b, 0, 9)); // คิวหลัง: ช่องเดียวกัน ไม่ได้คะแนน
+  reveal(game);
+  const wipe = game.log.find((e) => e.type === 'wipe');
+  assert.deepEqual(wipe.gains, [{ playerId: a.id, points: 5 }]);
+  assert.deepEqual([a.score, c.score], [5, 0]);
+});
+
+test('คนหลุด: คนตัดสินใจคือหัวห้อง ถัดไปตามที่นั่งถ้าหัวห้องหลุด และถามเมื่อครบเวลาเท่านั้น', () => {
+  let clock = 1000;
+  const game = new Game('AWAY', { now: () => clock });
+  const [a, b, c] = ['A', 'B', 'C'].map((name) => game.addPlayer(name));
+  assert.equal(game.decider(), a.id);
+  game.setConnected(c.id, false);
+  game.markOverdue(c.id);
+  clock += 125_000;
+  assert.deepEqual(game.view(a.id).askKick, [{ id: c.id, minutes: 2 }]);
+  assert.deepEqual(game.view(b.id).askKick, []);
+  game.setConnected(a.id, false);
+  assert.equal(game.decider(), b.id);
+  assert.deepEqual(game.view(b.id).askKick.map((p) => p.id), [c.id]);
+  assert.throws(() => game.resolveAbsent(a.id, c.id, true), /หัวห้อง/);
+  game.resolveAbsent(b.id, c.id, false);
+  assert.deepEqual(game.view(b.id).askKick, []);
+  assert.throws(() => game.resolveAbsent(b.id, c.id, true), /มีคำตอบไปแล้ว/);
+  game.markOverdue(c.id);
+  game.setConnected(c.id, true);
+  assert.equal(c.overdue, false, 'กลับมาแล้วคำถามหายไป');
+  game.markOverdue(c.id);
+  assert.equal(c.overdue, false, 'คนออนไลน์ไม่ถูกถาม');
+
+  // หัวห้องย้ายให้คนถัดไปตามที่นั่ง ไม่ใช่คนแรกของห้อง
+  game.setConnected(a.id, true);
+  game.hostId = b.id;
+  game.setConnected(b.id, false);
+  game.ensureHost();
+  assert.equal(game.hostId, c.id);
+});
+
 test('จำลองเกมสุ่มแบบมีไอเทม: ผลเมื่อระเบิดกระดานต้องตรงกับยิงทีละนัด', () => {
   let wipes = 0;
   const used = { shield: 0, nuke: 0, radar: 0 };
@@ -840,7 +929,7 @@ test('จำลองเกมสุ่มแบบมีไอเทม: ผล
     const fast = build();
     const slow = build();
     slow.findCoveredBoard = () => null;
-    const summary = (g) => g.players.map((p) => [p.alive, p.bullets, p.alive ? p.shots : null]);
+    const summary = (g) => g.players.map((p) => [p.alive, p.bullets, p.score, p.alive ? p.shots : null]);
 
     for (let round = 0; fast.phase !== 'over'; round++) {
       assert.ok(round < 500, `เกม ${n} ไม่จบ`);

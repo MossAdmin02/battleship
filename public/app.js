@@ -505,7 +505,7 @@
         canClick: (cell) => !p.shots[cell],
       }),
       h('div', { class: 'info' },
-        h('span', { class: 'bullets', title: 'กระสุน' }, `● ${p.bullets}`),
+        h('span', { class: 'bullets', title: 'กระสุน และคะแนน' }, `● ${p.bullets}`, h('b', { class: 'score' }, ` ★ ${p.score}`)),
         badge && h('span', { class: `badge${outcome}` }, badge),
         h('span', { class: 'nametag' }, own ? `${p.name} (คุณ)` : displayName(p)),
       ),
@@ -588,7 +588,7 @@
         h('span', { class: 'pick-text' },
           h('b', null, displayName(p)),
           h('small', null, `● ${p.bullets} · ยาน ${p.cellsLeft} ช่อง${p.escaped ? ' 🛸' : ''}`),
-          h('small', { class: 'pick-state' }, badgeFor(p) || ''),
+          h('small', { class: 'pick-state' }, h('b', { class: 'score' }, `★ ${p.score}`), ` ${badgeFor(p) || ''}`),
         ),
         aimed > 0 && h('em', { class: 'count' }, `เล็ง ${aimed}`));
       }),
@@ -874,7 +874,8 @@
     const targetId = ['shot', 'wipe'].includes(last.type) ? last.target : pending[0]?.target ?? fired[fired.length - 1]?.target;
     const target = player(targetId);
 
-    const side = (label, id, kind) => h('span', { class: `who ${kind}` }, h('small', null, label), h('b', null, nameOf(id)));
+    const side = (label, id, kind) => h('span', { class: `who ${kind}` },
+      h('small', null, `${label} · ★ ${player(id)?.score ?? 0}`), h('b', null, nameOf(id)));
 
     return h('section', { class: 'panel stage' },
       h('div', { class: 'versus' },
@@ -1059,7 +1060,8 @@
         h('li', null, 'ช่วงเปิดคำสั่ง: เปิดทีละคน ปกติผลัดกันเริ่มทีละคนทุกรอบ หัวห้องเลือกแบบ "ส่งก่อนยิงก่อน" ได้'),
         h('li', null, 'ถ้าคำสั่งที่เปิดอยู่เล็งครบทุกช่องที่เหลือของกระดานใด กระดานนั้นระเบิดและตกรอบ ไม่ต้องยิงทีละนัด'),
         h('li', null, h('b', null, 'ยิงพลาด'), ' กระสุนนัดนั้นเป็นของเจ้าของกระดานทันที'),
-        h('li', null, h('b', null, 'ยิงโดน'), ' กระสุนนัดนั้นหายไปจากเกม'),
+        h('li', null, h('b', null, 'ยิงโดน'), ' กระสุนนัดนั้นหายไปจากเกม และคนยิงได้ 1 คะแนน (กระสุนทำลายล้างได้ช่องละ 1 คะแนนตามที่ทำลาย) คะแนนไม่ใช้ตัดสินแพ้ชนะ'),
+        h('li', null, `ใครหลุดเกิน ${Rules.LIMITS.awayAskSeconds / 60} นาที หัวห้อง (หรือคนถัดไปถ้าหัวห้องหลุด) จะถูกถามว่าจะเตะออกไหม ถ้ารอต่อจะถามอีกครั้งเมื่อครบเวลา`),
         h('li', null, 'ยิงช่องที่เพิ่งถูกคนอื่นยิงไปก่อนในรอบเดียวกัน นับว่าพลาด'),
         h('li', null, 'เรือจมครบทุกลำ = ตกรอบ นัดที่ยังรอยิงกระดานนั้นจะถูกข้าม คนสุดท้ายที่รอดเป็นผู้ชนะ'),
         h('li', null, 'ถ้ากระสุนหมดทุกคน หรือไม่มีใครยิง 3 รอบติด คนที่เหลือช่องเรือมากที่สุดชนะ'),
@@ -1255,16 +1257,21 @@
         const { icon, title } = ITEM_INFO[event.item];
         return `${icon} ${name(event.playerId)} ใช้${title} (จ่าย ${Rules.ITEMS[event.item].cost} นัด)`;
       }
-      case 'left': return `${name(event.playerId)} ออกจากเกม`;
+      case 'left': return event.kicked
+        ? `${name(event.playerId)} ถูกนำออกจากเกม (หลุดการเชื่อมต่อ)`
+        : `${name(event.playerId)} ออกจากเกม`;
       case 'over': return 'จบเกม';
       case 'escape': return `🛸 ${name(event.playerId)} สละยาน ยานเล็กแตกตัวหนีจากยานใหญ่ (จ่าย ${state.limits.escapeCost} นัด)`;
-      case 'wipe': return `💥 ${name(event.shooterId)} เล็งครบทุกช่องของ ${name(event.target)} — ระเบิดทั้งกระดาน ${name(event.target)} ตกรอบ`;
+      case 'wipe': {
+        const gains = event.gains.map((g) => `${name(g.playerId)} +${g.points}`).join(', ');
+        return `💥 ${name(event.shooterId)} เล็งครบทุกช่องของ ${name(event.target)} — ระเบิดทั้งกระดาน ${name(event.target)} ตกรอบ (คะแนน: ${gains})`;
+      }
       case 'shot': {
         let text = `${name(event.shooterId)} ยิง${event.nuke ? ' ☄️ กระสุนทำลายล้างใส่' : ''} ${name(event.target)} ช่อง ${Rules.cellName(event.cell)} — `;
         if (event.result === 'blocked') {
           text += '🛡️ โล่ป้องกันไว้';
         } else if (event.result === 'hit') {
-          text += '💥 โดน!';
+          text += `💥 โดน! +${event.points} คะแนน`;
           if (event.sunk) text += ` เรือขนาด ${event.sunk} จม`;
           if (event.eliminated) text += ` ${name(event.target)} ตกรอบ`;
           if (event.skipped) text += ` (ข้ามอีก ${event.skipped} นัดที่เล็งกระดานนี้)`;
@@ -1319,7 +1326,7 @@
 
   function resultContent(won) {
     const winners = state.players.filter((p) => state.winnerIds.includes(p.id));
-    const losers = state.players.filter((p) => !state.winnerIds.includes(p.id));
+    const losers = state.players.filter((p) => !state.winnerIds.includes(p.id)).sort((a, b) => b.score - a.score);
     const draw = winners.length > 1;
     let verdict = '💀 คุณแพ้';
     if (won) verdict = draw ? '🤝 คุณเสมอ' : '🎉 คุณชนะ!';
@@ -1327,10 +1334,12 @@
       svg(TROPHY),
       h('p', { class: 'result-label' }, draw ? 'เสมอกัน' : 'ผู้ชนะ'),
       h('h2', { id: 'result-title' }, winners.map(displayName).join(', ') || '-'),
+      winners.length > 0 && h('p', { class: 'result-score' },
+        draw ? winners.map((p) => `${p.name} ★ ${p.score}`).join(' · ') : `★ ${winners[0].score} คะแนน`),
       h('p', { class: 'muted' }, WIN_REASONS[state.winReason]),
       h('p', { class: `verdict ${won ? 'win' : 'lose'}` }, verdict),
       losers.length > 0 && h('ul', { class: 'losers', 'aria-label': 'ผู้แพ้' },
-        losers.map((p) => h('li', null, `💀 ${p.id === state.you ? 'คุณ' : displayName(p)} แพ้`))),
+        losers.map((p) => h('li', null, `💀 ${p.id === state.you ? 'คุณ' : displayName(p)} แพ้ · ★ ${p.score}`))),
       h('div', { class: 'result-actions' },
         rematchControl(),
         h('button', { type: 'button', onclick: () => resultDialog.close() }, 'ดูกระดาน'),
@@ -1347,7 +1356,7 @@
       return;
     }
     if (resultClosed) return;
-    const key = JSON.stringify([state.code, state.you, state.hostId, state.winnerIds, state.players.map((p) => p.name)]);
+    const key = JSON.stringify([state.code, state.you, state.hostId, state.winnerIds, state.players.map((p) => [p.name, p.score])]);
     if (key !== resultKey) {
       resultKey = key;
       const won = state.winnerIds.includes(state.you);
@@ -1355,6 +1364,50 @@
       resultDialog.replaceChildren(...resultContent(won));
     }
     if (!resultDialog.open) resultDialog.showModal();
+  }
+
+  // ---------- ถามว่าจะเตะคนที่หลุดนานออกไหม ----------
+
+  const askDialog = document.getElementById('ask');
+  let askKey = ''; // วาดใหม่เฉพาะเมื่อคำถามเปลี่ยน ปุ่มจะได้ไม่ถูกสร้างซ้ำระหว่างกด
+
+  const answerAbsent = (playerId, kick) => send('absent', { playerId, kick });
+
+  // กด Esc ถือว่ารอต่อ
+  askDialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    const target = state?.askKick[0];
+    if (target) answerAbsent(target.id, false);
+  });
+
+  /** เปิดคำถามเมื่อฉันเป็นคนตัดสินใจและมีคนหลุดนาน ถามทีละคน */
+  function syncAsk() {
+    const target = state?.askKick[0];
+    if (!target) {
+      askKey = '';
+      if (askDialog.open) askDialog.close();
+      return;
+    }
+    const gone = player(target.id);
+    const playing = ['placing', 'command', 'reveal'].includes(state.phase) && gone.alive;
+    const key = JSON.stringify([state.code, target, playing]);
+    if (key !== askKey) {
+      askKey = key;
+      const kick = h('button', { type: 'button', class: 'primary', disabled: true, onclick: () => answerAbsent(target.id, true) }, 'เตะออก');
+      // คำถามอาจเด้งขึ้นตรงที่กำลังกดอยู่ จึงหน่วงปุ่มเตะไว้ครู่หนึ่งกันกดพลาด
+      setTimeout(() => { kick.disabled = false; }, 800);
+      askDialog.replaceChildren(...[
+        h('h2', { id: 'ask-title' }, `🔌 ${gone.name} หลุด`),
+        h('p', null, `ไม่ได้เชื่อมต่อมา ${Math.max(target.minutes, state.limits.awayAskSeconds / 60)} นาทีแล้ว ต้องการเตะออกจากห้องไหม?`),
+        playing && h('p', { class: 'note' }, 'ถ้าเตะออกระหว่างเกม คนนี้จะตกรอบ'),
+        h('div', { class: 'result-actions' },
+          h('button', { type: 'button', onclick: () => answerAbsent(target.id, false) },
+            `รออีก ${state.limits.awayAskSeconds / 60} นาที`),
+          kick,
+        ),
+      ].filter(Boolean));
+    }
+    if (!askDialog.open) askDialog.showModal();
   }
 
   function actionBar() {
@@ -1393,7 +1446,7 @@
       'own',
       'กระดานของคุณ',
       () => h('div', { class: 'solo' }, playerBoard(me())),
-      `● ${me().bullets} · ยาน ${me().cellsLeft} ช่อง`,
+      `● ${me().bullets} · ยาน ${me().cellsLeft} ช่อง · ★ ${me().score}`,
     );
 
     let body;
@@ -1478,6 +1531,7 @@
       scrollAfterRender = null;
     }
     syncResult();
+    syncAsk(); // เปิดทีหลังจึงอยู่บนหน้าต่างผลเกม
   }
 
   applyEffects();

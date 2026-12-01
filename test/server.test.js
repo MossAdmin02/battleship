@@ -217,15 +217,78 @@ test('คนที่หลุดตอนเล่นอีกรอบยั�
   assert.equal((await again.send('resume', { code: room.code, token: seat.token })).playerId, seat.playerId);
 });
 
-test('หลุดจากห้องรอนานเกินกำหนดถูกนำออก แม้ผ่านการเล่นอีกรอบมาแล้ว', async (t) => {
-  const { client } = await start(t, { lobbyGraceMs: 80 });
+test('หลุดนานเกินกำหนด: ถามหัวห้อง ถ้ารอต่อจะถามอีกรอบ ถ้าเตะจึงออก', async (t) => {
+  const { app, client } = await start(t, { awayAskMs: 150 });
   const a = await client();
   const b = await client();
+  const c = await client();
   const room = await a.send('create', { name: 'A' });
-  await b.send('join', { code: room.code, name: 'B' });
-  await a.until((s) => s.players.length === 2);
-  b.socket.disconnect();
-  await a.until((s) => s.players.length === 1);
+  const seatB = await b.send('join', { code: room.code, name: 'B' });
+  const seatC = await c.send('join', { code: room.code, name: 'C' });
+  await a.send('start');
+  for (const player of [a, b, c]) await player.send('place', { ships: Rules.randomFleet() });
+  c.socket.disconnect();
+  await a.until((s) => s.players[2]?.connected === false);
+  assert.deepEqual(a.state.askKick, [], 'ยังไม่ครบเวลา');
+
+  const asked = await a.until((s) => s.askKick.length === 1);
+  assert.equal(asked.askKick[0].id, seatC.playerId);
+  await b.until((s) => s.players[2].connected === false);
+  assert.deepEqual(b.state.askKick, [], 'ถามเฉพาะหัวห้อง');
+  assert.equal((await b.send('absent', { playerId: seatC.playerId, kick: true })).ok, false);
+  assert.equal((await a.send('absent', { playerId: seatC.playerId, kick: 'yes' })).ok, false);
+  assert.equal((await a.send('absent', { playerId: seatB.playerId, kick: true })).ok, false, 'ออนไลน์อยู่');
+
+  const before = Date.now();
+  assert.ok((await a.send('absent', { playerId: seatC.playerId, kick: false })).ok);
+  await a.until((s) => s.askKick.length === 0);
+  await a.until((s) => s.askKick.length === 1);
+  assert.ok(Date.now() - before >= 140, 'นับใหม่ครบรอบก่อนถามอีกครั้ง');
+  assert.equal(app.rooms.get(room.code).game.players.length, 3);
+
+  assert.ok((await a.send('absent', { playerId: seatC.playerId, kick: true })).ok);
+  const after = await a.until((s) => s.players[2].left);
+  assert.deepEqual([after.players[2].alive, after.askKick], [false, []]);
+  assert.ok(after.log.some((e) => e.type === 'left' && e.kicked));
+
+  // คนที่ถูกเตะกลับมา ได้รับแจ้ง ทั้งแท็บเดิมและหน้าใหม่
+  const back = await client();
+  for (const [event, payload] of [
+    ['resume', { code: room.code, token: seatC.token }],
+    ['join', { code: room.code, name: 'C', token: seatC.token, sameTab: true }],
+  ]) {
+    const res = await back.send(event, payload);
+    assert.equal(res.ok, false);
+    assert.match(res.error, /ถูกนำออก/);
+  }
+});
+
+test('หัวห้องหลุด: คนถัดไปตามที่นั่งเป็นคนถูกถาม และคนที่กลับมาคำถามหายไป', async (t) => {
+  const { client } = await start(t, { awayAskMs: 100 });
+  const a = await client();
+  const b = await client();
+  const c = await client();
+  const room = await a.send('create', { name: 'A' });
+  const seatB = await b.send('join', { code: room.code, name: 'B' });
+  await c.send('join', { code: room.code, name: 'C' });
+  a.socket.disconnect();
+  await b.until((s) => s.askKick.some((p) => p.id === room.playerId));
+  await c.until((s) => s.players[0].connected === false);
+  assert.deepEqual(c.state.askKick, []);
+  assert.equal(b.state.hostId, room.playerId, 'ยังไม่ครบเวลาย้ายหัวห้อง ก็ถามคนถัดไปได้');
+  assert.equal(b.state.you, seatB.playerId);
+
+  const again = await client();
+  assert.ok((await again.send('resume', { code: room.code, token: room.token })).ok);
+  await b.until((s) => s.askKick.length === 0);
+
+  // เตะในห้องรอ แล้วกดเข้าห้องใหม่เองได้
+  again.socket.disconnect();
+  await b.until((s) => s.askKick.length === 1);
+  await b.send('absent', { playerId: room.playerId, kick: true });
+  await b.until((s) => s.players.length === 2 && s.hostId === seatB.playerId);
+  const manual = await client();
+  assert.ok((await manual.send('join', { code: room.code, name: 'A', token: room.token })).ok);
 });
 
 test('เล่นกับบอทผ่านเซิร์ฟเวอร์จนจบ และเหลือแต่บอทแล้วห้องปิด', async (t) => {

@@ -6,8 +6,10 @@ const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
 const { Game, GameError } = require('./game');
+const Rules = require('../public/shared');
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // ตัดตัวที่อ่านสับสน (I O 0 1)
+const KICKED = 'คุณถูกนำออกจากห้องเพราะหลุดการเชื่อมต่อ';
 
 const DEFAULTS = {
   // จังหวะการเปิดคำสั่ง (มิลลิวินาที)
@@ -15,7 +17,7 @@ const DEFAULTS = {
   botDelayMs: [600, 1600], // บอทแต่ละตัว "คิด" นานเท่าไรก่อนส่งคำสั่ง (ต่ำสุด, สูงสุด)
   botRaceMs: [8000, 25000], // โหมดส่งก่อนยิงก่อน: บอทส่งช่วงเวลาไหนของรอบ ขณะยังรอคนจริง
   hostGraceMs: 30_000, // หัวห้องหลุดนานเกินนี้ จะย้ายหัวห้องให้คนอื่น (ที่นั่งยังอยู่)
-  lobbyGraceMs: 5 * 60_000, // หลุดนานเกินนี้ในห้องรอจึงถูกนำออก เผื่อสลับแอปไปส่งลิงก์ชวนเพื่อน
+  awayAskMs: Rules.LIMITS.awayAskSeconds * 1000, // หลุดนานเกินนี้ จะถามหัวห้องว่าจะเตะออกไหม
   aliveMs: 2000, // รอหน้าต่างเดิมตอบนานเท่านี้ ก่อนถือว่าค้างหรือถูกปิดไปแล้ว
   emptyRoomMs: 10 * 60_000, // ห้องที่ไม่มีใครออนไลน์จะถูกลบ
   maxRooms: 500,
@@ -55,7 +57,7 @@ function createApp(options = {}) {
       game: new Game(newCode()),
       sockets: new Map(),
       hostTimers: new Map(),
-      graceTimers: new Map(),
+      awayTimers: new Map(),
       timer: null,
       timerKey: null,
       botTimer: null,
@@ -71,7 +73,7 @@ function createApp(options = {}) {
     clearTimeout(room.timer);
     clearTimeout(room.botTimer);
     clearTimeout(room.emptyTimer);
-    for (const timer of [...room.hostTimers.values(), ...room.graceTimers.values()]) clearTimeout(timer);
+    for (const timer of [...room.hostTimers.values(), ...room.awayTimers.values()]) clearTimeout(timer);
     rooms.delete(room.game.code);
   }
 
@@ -167,7 +169,7 @@ function createApp(options = {}) {
     watchEmpty(room);
   }
 
-  /** คนที่หลุดอยู่จะได้เวลารอช่วงหนึ่ง: หัวห้องถูกย้ายก่อน ส่วนที่นั่งในห้องรอเก็บไว้นานกว่านั้น */
+  /** คนที่หลุดอยู่: หัวห้องถูกย้ายก่อน และเมื่อหลุดนานจะถามหัวห้องว่าจะเตะออกไหม ไม่มีใครถูกนำออกเอง */
   function watchAbsent(room) {
     const { game } = room;
     for (const player of game.players) {
@@ -179,21 +181,19 @@ function createApp(options = {}) {
           update(room);
         }, config.hostGraceMs));
       }
-      // ระหว่างเกมไม่นำใครออก นับเวลาเฉพาะในห้องรอ
-      if (game.phase !== 'lobby' || room.graceTimers.has(id)) continue;
-      room.graceTimers.set(id, setTimeout(() => {
-        room.graceTimers.delete(id);
-        if (game.phase !== 'lobby') return;
-        game.removePlayer(id);
-        if (!game.hasHumans()) destroyRoom(room);
-        else update(room);
-      }, config.lobbyGraceMs));
+      // ถามค้างอยู่แล้วไม่ต้องนับ ถ้าตอบว่าไม่เตะ overdue จะถูกล้าง แล้วนับใหม่ตรงนี้
+      if (player.overdue || room.awayTimers.has(id)) continue;
+      room.awayTimers.set(id, setTimeout(() => {
+        room.awayTimers.delete(id);
+        game.markOverdue(id);
+        update(room);
+      }, config.awayAskMs));
     }
   }
 
   /** ยกเลิกการนับเวลาหลุดของที่นั่งนี้ */
   function stopWaiting(room, playerId) {
-    for (const timers of [room.hostTimers, room.graceTimers]) {
+    for (const timers of [room.hostTimers, room.awayTimers]) {
       clearTimeout(timers.get(playerId));
       timers.delete(playerId);
     }
@@ -287,6 +287,9 @@ function createApp(options = {}) {
       const room = rooms.get(String(code ?? '').trim().toUpperCase());
       if (!room) throw new GameError('ไม่พบห้องนี้');
 
+      // แท็บเดิมที่ถูกนำออกต้องไม่กลับเข้าห้องเอง ถ้าอยากเข้าใหม่ต้องกดเข้าห้องเอง
+      if (sameTab && room.game.wasKicked(token)) throw new GameError(KICKED);
+
       // กลับเข้าที่นั่งเดิม: แท็บเดิม หรือเจ้าของที่นั่งหลุดอยู่
       const seat = typeof token === 'string' ? room.game.findByToken(token) : null;
       if (seat && (sameTab || !room.sockets.has(seat.id))) {
@@ -309,6 +312,7 @@ function createApp(options = {}) {
       const find = () => {
         const room = rooms.get(String(code ?? '').trim().toUpperCase());
         if (!room) throw new GameError('ห้องเดิมปิดไปแล้ว');
+        if (room.game.wasKicked(token)) throw new GameError(KICKED);
         const seat = typeof token === 'string' ? room.game.findByToken(token) : null;
         if (!seat) throw new GameError('ที่นั่งเดิมของคุณไม่อยู่ในห้องนี้แล้ว');
         return { room, seat };
@@ -345,6 +349,7 @@ function createApp(options = {}) {
     inRoom('settings', (game, id, payload) => game.updateSettings(id, payload));
     inRoom('addBot', (game, id, { level }) => game.addBot(id, level));
     inRoom('removeBot', (game, id, { botId }) => game.removeBot(id, botId));
+    inRoom('absent', (game, id, { playerId, kick }) => game.resolveAbsent(id, playerId, kick));
     inRoom('start', (game, id) => game.start(id));
     inRoom('place', (game, id, { ships }) => game.placeShips(id, ships));
     inRoom('unready', (game, id) => game.unready(id));
