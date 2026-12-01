@@ -666,6 +666,8 @@ test('สละยาน: บอทใช้ได้ และเกมที�
   assert.ok(escapes > 50, `บอทใช้น้อยเกินไป (${escapes})`);
 });
 
+const [SHIELD, NUKE, RADAR] = ['shield', 'nuke', 'radar'].map((type) => Rules.ITEMS[type].cost);
+
 /** เกมเปิดไอเทมครบทุกชนิด */
 const itemSetup = (count = 2, settings = {}) => setup(count, {
   startBullets: 10, itemShield: true, itemNuke: true, itemRadar: true, ...settings,
@@ -697,11 +699,11 @@ test('ไอเทม: เงื่อนไขที่ใช้ไม่ได
   assert.throws(use('nuke', { target: b.id, cell: 0 }), /ถูกยิงไปแล้ว/);
   for (const cell of [1, 5, 6]) b.shots[cell] = 'miss';
   assert.throws(use('radar', { target: b.id, cell: 0 }), /ถูกยิงครบ/);
-  a.bullets = 2;
+  a.bullets = RADAR - 1;
   assert.throws(use('radar', { target: b.id, cell: 12 }), /กระสุน/);
-  a.bullets = 5;
+  a.bullets = SHIELD - 1;
   assert.throws(use('shield'), /กระสุน/);
-  assert.equal(a.bullets, 5, 'ใช้ไม่สำเร็จต้องไม่เสียกระสุน');
+  assert.equal(a.bullets, SHIELD - 1, 'ใช้ไม่สำเร็จต้องไม่เสียกระสุน');
   game.useItem(a.id, 'radar', { target: b.id, cell: 12 });
   assert.throws(use('radar', { target: b.id, cell: 18 }), /รอบละ 1/);
   game.submit(a.id, []);
@@ -717,7 +719,7 @@ test('เรดาร์: บอกแค่มีหรือไม่มีย
   const { game, players: [a, b, c] } = itemSetup(3);
   game.useItem(a.id, 'radar', { target: b.id, cell: 24 }); // กดมุมขวาล่าง กรอบเลื่อนเข้ามาที่ D4
   assert.deepEqual(a.scans, [{ target: b.id, cell: 18, cells: [18, 19, 23, 24], found: false, round: 1 }]);
-  assert.equal(a.bullets, 7);
+  assert.equal(a.bullets, 10 - RADAR);
   assert.deepEqual(game.view(a.id).myScans, a.scans);
   assert.deepEqual(game.view(b.id).myScans, []);
   const seen = () => game.view(b.id).players[0];
@@ -728,7 +730,7 @@ test('เรดาร์: บอกแค่มีหรือไม่มีย
   game.submit(a.id, []);
   game.submit(b.id, []);
   game.submit(c.id, []);
-  assert.deepEqual([seen().bullets, seen().item], [7, { type: 'radar' }]);
+  assert.deepEqual([seen().bullets, seen().item], [10 - RADAR, { type: 'radar' }]);
   const event = game.view(b.id).log.find((e) => e.type === 'item');
   assert.deepEqual(Object.keys(event).sort(), ['item', 'names', 'playerId', 'seq', 'type'], 'ไม่บอกเป้าและผล');
   reveal(game);
@@ -745,7 +747,7 @@ test('กระสุนทำลายล้าง: โดนนัดเดี
   const { game, players: [a, b] } = itemSetup();
   game.setDraft(a.id, at(b, 1, 24));
   game.useItem(a.id, 'nuke', { target: b.id, cell: 1 });
-  assert.equal(a.bullets, 6);
+  assert.equal(a.bullets, 10 - NUKE);
   assert.deepEqual(a.draft.map((s) => s.cell), [24], 'ช่องซ้ำกับทำลายล้างถูกตัดออก');
   assert.throws(() => game.setDraft(a.id, at(b, 1)), /ทำลายล้าง/);
   assert.equal(game.view(b.id).players[0].item, null);
@@ -759,19 +761,19 @@ test('กระสุนทำลายล้าง: โดนนัดเดี
   const event = game.lastEvent;
   assert.deepEqual([event.nuke, event.result, event.sunk, event.cells], [true, 'hit', 3, [1, 0, 2]]);
   assert.deepEqual([b.shots[0], b.shots[1], b.shots[2]], ['hit', 'hit', 'hit']);
-  assert.equal(a.bullets, 5, 'นัดธรรมดาหัก 1 ส่วนทำลายล้างจ่ายไปแล้ว');
+  assert.equal(a.bullets, 10 - NUKE - 1, 'นัดธรรมดาหัก 1 ส่วนทำลายล้างจ่ายไปแล้ว');
   assert.deepEqual(game.view(a.id).players[1].ships, [FLEET[0]], 'ยานที่จมเปิดให้เห็น');
 });
 
 test('กระสุนทำลายล้าง: พลาดแล้วเจ้าของกระดานได้ 1 นัด และใช้กระสุนหมดก็ยังยิง', () => {
-  const { game, players: [a, b] } = itemSetup(2, { startBullets: Rules.ITEMS.nuke.cost });
+  const { game, players: [a, b] } = itemSetup(2, { startBullets: NUKE });
   game.useItem(a.id, 'nuke', { target: b.id, cell: 24 });
   assert.equal(a.submitted, true, 'กระสุนหมด ระบบส่งให้เอง');
   game.submit(b.id, []);
   assert.equal(game.idleRounds, 0, 'นับว่ามีการยิง');
   reveal(game);
   assert.equal(b.shots[24], 'miss');
-  assert.deepEqual([a.bullets, b.bullets], [0, 5]);
+  assert.deepEqual([a.bullets, b.bullets], [0, NUKE + 1]);
 });
 
 test('กระสุนทำลายล้าง: ยานลำเดียวกันที่คนยิงทีหลังเล็งไว้ นับเป็นช่องซ้ำ', () => {
@@ -788,7 +790,7 @@ test('กระสุนทำลายล้าง: ยานลำเดีย
 test('โล่: กันทุกนัดในรอบนั้น กระสุนเป็นของเจ้าของโล่ และช่องยังยิงใหม่ได้', () => {
   const { game, players: [a, b] } = itemSetup();
   game.useItem(b.id, 'shield');
-  assert.equal(b.bullets, 4);
+  assert.equal(b.bullets, 10 - SHIELD);
   assert.deepEqual([game.view(a.id).players[1].bullets, game.view(a.id).players[1].item], [10, null]);
   game.useItem(a.id, 'nuke', { target: b.id, cell: 0 });
   game.submit(a.id, at(b, 3, 24));
@@ -799,8 +801,8 @@ test('โล่: กันทุกนัดในรอบนั้น กร�
   assert.deepEqual(shots.map((e) => e.result), ['blocked', 'blocked', 'blocked']);
   assert.deepEqual(b.shots, {});
   assert.ok(shots.every((e) => e.transferred));
-  // A จ่ายทำลายล้าง 4 และยิง 2 นัด ส่วน B เหลือ 4 หลังซื้อโล่ แล้วได้ 3 นัดที่กันไว้ (ทำลายล้างนับ 1 นัด)
-  assert.deepEqual([a.bullets, b.bullets], [4, 7]);
+  // A จ่ายค่าทำลายล้างและยิง 2 นัด ส่วน B จ่ายค่าโล่ แล้วได้ 3 นัดที่กันไว้ (ทำลายล้างนับ 1 นัด)
+  assert.deepEqual([a.bullets, b.bullets], [10 - NUKE - 2, 10 - SHIELD + 3]);
 
   // รอบถัดไปโล่หมดแล้ว
   assert.equal(b.item, null);
@@ -819,7 +821,7 @@ test('โล่: กระดานที่เล็งครบทุกช่
   reveal(game);
   assert.equal(b.alive, true);
   assert.deepEqual(b.shots, {});
-  assert.deepEqual([a.bullets, b.bullets], [0, 29]);
+  assert.deepEqual([a.bullets, b.bullets], [0, 10 - SHIELD + ALL_CELLS.length]);
   assert.ok(!game.log.some((e) => e.type === 'wipe'));
 });
 

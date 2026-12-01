@@ -92,7 +92,7 @@ test('ซื้อไอเทมผ่าน socket: ผลเรดาร์�
   assert.ok((await a.send('item', { type: 'radar', target: enemy, cell: 12 })).ok);
   const mine = await a.until((s) => s.myScans.length === 1);
   assert.equal(typeof mine.myScans[0].found, 'boolean');
-  assert.equal(mine.players[0].bullets, 7);
+  assert.equal(mine.players[0].bullets, 10 - Rules.ITEMS.radar.cost);
   const theirs = await b.until((s) => s.phase === 'command');
   assert.deepEqual([theirs.myScans, theirs.players[0].bullets, theirs.players[0].item], [[], 10, null]);
 });
