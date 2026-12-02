@@ -16,7 +16,8 @@ const SHIP_CELLS = FLEET.flatMap((s) => Rules.cellsOf(s));
 function setup(count = 2, settings = {}) {
   const game = new Game('TEST');
   const players = Array.from({ length: count }, (_, i) => game.addPlayer(`P${i + 1}`));
-  game.updateSettings(players[0].id, { startBullets: 3, ...settings });
+  // กติกาส่วนใหญ่ทดสอบโดยไม่เพิ่มกระสุนให้ทุกรอบ (ค่าเริ่มต้นของห้องจริงคือเปิด)
+  game.updateSettings(players[0].id, { startBullets: 3, autoBullet: false, ...settings });
   game.start(players[0].id);
   for (const p of players) game.placeShips(p.id, FLEET);
   return { game, players };
@@ -267,15 +268,16 @@ test('หัวห้อง ชื่อซ้ำ จำนวนคน แล�
   assert.equal(game.hostId, null);
 });
 
-test('เพิ่มกระสุนทุกรอบ: ปิดเป็นค่าเริ่มต้น และรับเฉพาะ true/false', () => {
+test('เพิ่มกระสุนทุกรอบ: เปิดเป็นค่าเริ่มต้น ปิดได้ และรับเฉพาะ true/false', () => {
   const game = new Game('ROOM');
   const a = game.addPlayer('a');
-  assert.equal(game.settings.autoBullet, false);
-  assert.throws(() => game.updateSettings(a.id, { autoBullet: 'yes' }), /เพิ่มกระสุน/);
-  game.updateSettings(a.id, { autoBullet: true });
+  assert.equal(game.settings.autoBullet, true);
   assert.equal(game.view(a.id).settings.autoBullet, true);
+  assert.throws(() => game.updateSettings(a.id, { autoBullet: 'yes' }), /เพิ่มกระสุน/);
   game.updateSettings(a.id, { autoBullet: false });
   assert.equal(game.settings.autoBullet, false);
+  game.updateSettings(a.id, { autoBullet: true });
+  assert.equal(game.view(a.id).settings.autoBullet, true);
 });
 
 test('เพิ่มกระสุนทุกรอบ: ได้ตั้งแต่รอบที่ 2 และเกมไม่จบเพราะกระสุนหมด', () => {
@@ -1010,6 +1012,7 @@ test('จำลองเกมสุ่มจำนวนมาก ต้อง�
     const count = 2 + (n % 7);
     const game = new Game('SIM');
     const players = Array.from({ length: count }, (_, i) => game.addPlayer(`s${i}`));
+    game.updateSettings(players[0].id, { autoBullet: false }); // เพิ่มกระสุนรอบละนัดจะทำให้ยอดรวมเพิ่ม
     game.start(players[0].id);
     game.autoPlace();
     let total = count * game.settings.startBullets;

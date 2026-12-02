@@ -46,7 +46,11 @@
     if (bullets >= minStartBullets && bullets <= maxStartBullets) out.startBullets = bullets;
     const seconds = Number(read('localStorage', 'commandSeconds'));
     if (commandSeconds.includes(seconds)) out.commandSeconds = seconds;
-    for (const key of Object.keys(SWITCHES)) if (read('localStorage', key) === 'on') out[key] = true;
+    // จำทั้งเปิดและปิด เพราะบางตัวเลือกเปิดเป็นค่าเริ่มต้น (ไม่มีค่าที่บันทึก = ใช้ค่าเริ่มต้น)
+    for (const key of Object.keys(SWITCHES)) {
+      const value = read('localStorage', key);
+      if (value === 'on' || value === 'off') out[key] = value === 'on';
+    }
     const order = read('localStorage', 'turnOrder');
     if (Rules.LIMITS.turnOrders.includes(order)) out.turnOrder = order;
     return out;
@@ -1041,7 +1045,7 @@
       select('commandSeconds', 'เวลาเขียนคำสั่งยิง', Rules.LIMITS.commandSeconds, (v) => `${v} วินาที`),
       select('turnOrder', 'ลำดับการยิง', Rules.LIMITS.turnOrders, (v) => TURN_ORDERS[v]),
       settingSwitches(current, (key) => ({
-        onchange: (e) => write('localStorage', key, e.target.checked ? 'on' : null),
+        onchange: (e) => write('localStorage', key, e.target.checked ? 'on' : 'off'),
       })),
       h('label', { class: 'setting switch' }, 'เอฟเฟกต์เคลื่อนไหว', h('input', {
         type: 'checkbox',

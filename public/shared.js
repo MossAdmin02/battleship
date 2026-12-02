@@ -24,7 +24,7 @@
   // turnOrder: 'rotate' ผลัดกันเริ่มทีละคนทุกรอบ, 'fastest' ใครส่งคำสั่งก่อนได้ยิงก่อน
   // shipEscape: ยานใหญ่โดน 2 ช่อง จ่ายกระสุนให้ช่องที่เหลือแตกตัวหนีไปที่ใหม่ได้
   const DEFAULT_SETTINGS = {
-    startBullets: 8, commandSeconds: 60, autoBullet: false, turnOrder: 'rotate', shipEscape: false,
+    startBullets: 8, commandSeconds: 60, autoBullet: true, turnOrder: 'rotate', shipEscape: false,
     itemShield: false, itemNuke: false, itemRadar: false,
   };
   // ไอเทม: จ่ายกระสุนตอนวางคำสั่งแล้วใช้ในรอบนั้นเลย คนละไม่เกิน 1 ชิ้นต่อรอบ แต่ละชิ้นเปิดแยกกันในห้อง
